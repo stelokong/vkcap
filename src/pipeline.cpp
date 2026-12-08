@@ -191,6 +191,8 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
     // Release its DMA-BUF FDs immediately after reading dimensions so frame 0 is grabbed fresh at base_ns.
     uint32_t src_w = 0;
     uint32_t src_h = 0;
+    uint32_t initial_crtc_gamma_size = 0;
+    bool initial_crtc_ctm = false;
     {
         auto probe_res = kms->grab_frame();
         if (!probe_res) return std::unexpected(probe_res.error());
@@ -200,6 +202,10 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
         src_h = probe_res->plane_src.valid()
             ? static_cast<uint32_t>(probe_res->plane_src.height)
             : probe_res->primary.height;
+        if (probe_res->crtc_color && probe_res->crtc_color->has_gamma) {
+            initial_crtc_gamma_size = probe_res->crtc_color->gamma_lut.size;
+            initial_crtc_ctm = probe_res->crtc_color->has_ctm;
+        }
     }
 
     CropRect eff_crop{};
@@ -262,14 +268,51 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
         target.height = enc_h;
     }
 
+    // Resolve effective HDR10 (ST.2084 PQ) mode from --hdr <off|auto|pq> and DRM HDR_OUTPUT_METADATA.
+    bool hdr_pq = (cfg.hdr == HdrMode::Pq) || (cfg.hdr == HdrMode::Auto && disp.hdr_metadata.active);
+    if (hdr_pq) {
+        Codec eff_c = planned_codec;
+        if (gpu.probed && !target.caps_for(eff_c).supports_10bit) {
+            if (!cfg.codec_explicit) {
+                if (target.av1.supported && target.av1.supports_10bit) {
+                    cfg.codec = Codec::Av1;
+                    cfg.codec_explicit = true;
+                    eff_c = Codec::Av1;
+                } else if (target.hevc.supported && target.hevc.supports_10bit) {
+                    cfg.codec = Codec::Hevc;
+                    cfg.codec_explicit = true;
+                    eff_c = Codec::Hevc;
+                }
+            }
+            if (!target.caps_for(eff_c).supports_10bit) {
+                if (cfg.hdr == HdrMode::Pq) {
+                    return std::unexpected(
+                        "HDR10 (--hdr pq) requires a 10-bit capable encoder (AV1 or HEVC with P010 support on this GPU).");
+                }
+                std::cerr << "[vkcap] Warning: HDR10 output detected on display, but selected GPU codec lacks 10-bit P010 support; falling back to SDR.\n";
+                hdr_pq = false;
+            }
+        }
+        if (hdr_pq) {
+            cfg.pixfmt = PixelFormat::P010;
+            cfg.pixfmt_explicit = true;
+        }
+    }
+
     // Tailor non-explicit profile parameters (codec, bitrate, FPS, QP, bit depth) to the
     // actual output resolution, display refresh rate, and GPU Vulkan Video capabilities.
     if (!cfg.from_saved_defaults) {
         auto adapt_res = adapt_config_to_target(cfg, target);
         if (!adapt_res) return std::unexpected(adapt_res.error());
     }
+    if (hdr_pq) {
+        cfg.pixfmt = PixelFormat::P010;
+        cfg.color_space = ColorSpace::Bt2020;
+        cfg.color_range = ColorRange::Limited;
+        cfg.dither = false;
+    }
 
-    auto vk_res = VulkanCompute::create(cfg, gamut.enabled, gamut.matrix, disp.card_path);
+    auto vk_res = VulkanCompute::create(cfg, gamut.enabled && !hdr_pq, gamut.matrix, disp.card_path, hdr_pq);
     if (!vk_res) return std::unexpected(vk_res.error());
     auto vk = std::move(*vk_res);
 
@@ -299,7 +342,7 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
     }
 
     auto enc_res = VideoEncoder::open(cfg, enc_w, enc_h, vk->hw_device_ref(), vk->hw_frames_ref(),
-                                      audio != nullptr);
+                                      audio != nullptr, hdr_pq, hdr_pq ? &disp.hdr_metadata : nullptr);
     if (!enc_res) return std::unexpected(enc_res.error());
     auto encoder = std::move(*enc_res);
     if (!encoder->audio_enabled()) {
@@ -337,23 +380,44 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
     const std::string crop_str = eff_crop.valid()
         ? std::format(", crop {}x{}+{}+{}", eff_crop.width, eff_crop.height, eff_crop.x, eff_crop.y)
         : "";
+    std::string extra_feats;
+    if (hdr_pq) extra_feats += ", HDR10 PQ";
+    if (cfg.sharp_chroma) extra_feats += ", sharp-chroma";
+    if (cfg.sharpen > 0.001f && (enc_w != active_w || enc_h != active_h)) {
+        extra_feats += std::format(", CAS {:.2f}", cfg.sharpen);
+    }
+    if (vk->scene_detect_enabled()) extra_feats += ", scene-cut";
+    const std::string color_desc = hdr_pq
+        ? (initial_crtc_gamma_size > 0
+               ? std::format("HDR10 ST.2084 PQ BT.2020 (peak {:.0f} nits, CRTC GAMMA_LUT {}{})",
+                             disp.hdr_metadata.max_display_nits, initial_crtc_gamma_size,
+                             initial_crtc_ctm ? "+CTM" : "")
+               : std::format("HDR10 ST.2084 PQ BT.2020 (peak {:.0f} nits, cursor {:.0f} nits, scRGB 1.0={:.0f} nits)",
+                             disp.hdr_metadata.max_display_nits, cfg.hdr_sdr_nits, cfg.hdr_scrgb_nits))
+        : gamut.description;
     if (encoder->replay_mode()) {
         std::cerr << std::format(
-            "[vkcap] Instant Replay ({}s rolling buffer, {} {}x{}@{:.1f}Hz -> {}x{}, {} {}, CFR {}fps{}{})\n"
-            "[vkcap] Color gamut: {} | Audio: {}\n"
-            "[vkcap] Press 's'/Enter (or send SIGUSR2) to save replay, Ctrl+C to stop.\n",
+            "[vkcap] Instant Replay ({}s rolling buffer, {} {}x{}@{:.1f}Hz -> {}x{}, {} {}, CFR {}fps{}{}{})\n"
+            "[vkcap] Color: {} | Audio: {}\n",
             cfg.replay_seconds, disp.connector_name, src_w, src_h, disp.refresh_hz, enc_w, enc_h,
             vcodec_str, cfg.pixfmt == PixelFormat::P010 ? "10-bit P010" : "8-bit NV12",
-            cfg.fps, crop_str, cfg.capture_cursor ? ", hw-cursor" : "",
-            gamut.description, audio_desc);
+            cfg.fps, crop_str, cfg.capture_cursor ? ", hw-cursor" : "", extra_feats,
+            color_desc, audio_desc);
+        if (hdr_pq) {
+            std::cerr << "[vkcap] HDR tip: for 1:1 playback brightness, set display HDR reference brightness to 203 nits (mpv: --vo=gpu-next --target-colorspace-hint).\n";
+        }
+        std::cerr << "[vkcap] Press 's'/Enter (or send SIGUSR2) to save replay, Ctrl+C to stop.\n";
     } else {
         std::cerr << std::format(
-            "[vkcap] Recording {} ({} {}x{}@{:.1f}Hz -> {}x{}, {} {}, CFR {}fps{}{})\n"
-            "[vkcap] Color gamut: {} | Audio: {}\n",
+            "[vkcap] Recording {} ({} {}x{}@{:.1f}Hz -> {}x{}, {} {}, CFR {}fps{}{}{})\n"
+            "[vkcap] Color: {} | Audio: {}\n",
             cfg.output_path, disp.connector_name, src_w, src_h, disp.refresh_hz, enc_w, enc_h,
             vcodec_str, cfg.pixfmt == PixelFormat::P010 ? "10-bit P010" : "8-bit NV12",
-            cfg.fps, crop_str, cfg.capture_cursor ? ", hw-cursor" : "",
-            gamut.description, audio_desc);
+            cfg.fps, crop_str, cfg.capture_cursor ? ", hw-cursor" : "", extra_feats,
+            color_desc, audio_desc);
+        if (hdr_pq) {
+            std::cerr << "[vkcap] HDR tip: for 1:1 playback brightness, set display HDR reference brightness to 203 nits (mpv: --vo=gpu-next --target-colorspace-hint).\n";
+        }
         if (::isatty(STDIN_FILENO) != 0) {
             std::cerr << "[vkcap] Press 'p' to pause/resume, 'q' or Ctrl+C to stop.\n";
         }
@@ -377,12 +441,16 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
     // Stage 2: Dedicated Vulkan Video Encode thread (av1_vulkan on VCN)
     std::jthread encode_thread([&](std::stop_token) {
         pthread_setname_np(pthread_self(), "vkcap-enc");
+        const bool use_scene_cut = vk->scene_detect_enabled();
+        SceneCutDetector scene_det(cfg.fps, encoder->effective_idr_interval());
         EncodedInput item{};
         while (encode_queue.pop(item)) {
+            SceneStats scene_stats{};
             if (item.compute_slot != kNoComputeSlot) {
-                vk->wait_slot(item.compute_slot);
+                vk->wait_slot(item.compute_slot, use_scene_cut ? &scene_stats : nullptr);
             }
-            auto enc_err = encoder->encode_frame(item.frame, item.pts_ticks);
+            const bool force_kf = use_scene_cut && scene_det.update(scene_stats);
+            auto enc_err = encoder->encode_frame(item.frame, item.pts_ticks, force_kf);
             av_frame_free(&item.frame);
             if (!enc_err) {
                 record_err(enc_err.error());
@@ -530,6 +598,23 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
 
     uint32_t last_src_w = src_w;
     uint32_t last_src_h = src_h;
+    bool last_hdr_active = disp.hdr_metadata.active;
+    auto check_hdr_modeset = [&]() {
+        if (auto cur_hdr = kms->query_hdr_active(); cur_hdr && *cur_hdr != last_hdr_active) {
+            last_hdr_active = *cur_hdr;
+            if (*cur_hdr && !hdr_pq) {
+                std::lock_guard log_lk(stderr_mutex());
+                std::cerr << "\n[vkcap] Warning: display switched to HDR10 mid-recording (stream is SDR); "
+                             "restart vkcap to record in HDR10.\n"
+                          << std::flush;
+            } else if (!*cur_hdr && hdr_pq) {
+                std::lock_guard log_lk(stderr_mutex());
+                std::cerr << "\n[vkcap] Warning: display switched to SDR mid-recording (stream is HDR10); "
+                             "restart vkcap to record in SDR.\n"
+                          << std::flush;
+            }
+        }
+    };
 
     if (!stop_flag.load(std::memory_order_acquire)) {
         bool unused_dup = false;
@@ -672,6 +757,7 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
             if (auto hz = kms->query_refresh_hz()) {
                 pacer.update_refresh_hz(*hz);
             }
+            check_hdr_modeset();
             ++kms_misses;
             if (last_submitted_frame) {
                 if (AVFrame *dup = av_frame_clone(last_submitted_frame)) {
@@ -706,6 +792,9 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
             if (auto hz = kms->query_refresh_hz()) {
                 pacer.update_refresh_hz(*hz);
             }
+            check_hdr_modeset();
+        } else if (cfg.fps > 0 && (frame_idx % static_cast<int64_t>(cfg.fps)) == 0) {
+            check_hdr_modeset();
         }
         apply_clamped_crop(*frame_res);
 

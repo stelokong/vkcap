@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <ctime>
@@ -27,6 +28,7 @@ extern "C" {
 #include <libavutil/dict.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vulkan.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
 }
 
@@ -88,6 +90,7 @@ struct VkEncodeCaps {
     bool has_h264 = false;
     bool supports_b_frames = false;
     uint32_t max_quality_levels = 2;  // Conservative fallback if query unavailable
+    uint32_t max_active_refs = 0;
 };
 
 VkEncodeCaps probe_vk_encode_caps(AVBufferRef *hw_device_ref, Codec codec, PixelFormat pixfmt) {
@@ -168,6 +171,7 @@ VkEncodeCaps probe_vk_encode_caps(AVBufferRef *hw_device_ref, Codec codec, Pixel
         if (enc_caps.maxQualityLevels > 0) {
             caps.max_quality_levels = enc_caps.maxQualityLevels;
         }
+        caps.max_active_refs = vcaps.maxActiveReferencePictures;
         switch (codec) {
             case Codec::Av1:
                 caps.supports_b_frames = (av1_caps.maxBidirectionalCompoundReferenceCount > 0 &&
@@ -187,10 +191,157 @@ VkEncodeCaps probe_vk_encode_caps(AVBufferRef *hw_device_ref, Codec codec, Pixel
     return caps;
 }
 
+void fill_hdr_mdm(AVMasteringDisplayMetadata *mdm, const HdrMetadata &meta) noexcept {
+    constexpr int kChromaDen = 50000;
+    constexpr int kLumDen = 10000;
+    mdm->display_primaries[0][0] = av_make_q(static_cast<int>(std::llround(meta.rx * kChromaDen)), kChromaDen);
+    mdm->display_primaries[0][1] = av_make_q(static_cast<int>(std::llround(meta.ry * kChromaDen)), kChromaDen);
+    mdm->display_primaries[1][0] = av_make_q(static_cast<int>(std::llround(meta.gx * kChromaDen)), kChromaDen);
+    mdm->display_primaries[1][1] = av_make_q(static_cast<int>(std::llround(meta.gy * kChromaDen)), kChromaDen);
+    mdm->display_primaries[2][0] = av_make_q(static_cast<int>(std::llround(meta.bx * kChromaDen)), kChromaDen);
+    mdm->display_primaries[2][1] = av_make_q(static_cast<int>(std::llround(meta.by * kChromaDen)), kChromaDen);
+    mdm->white_point[0] = av_make_q(static_cast<int>(std::llround(meta.wx * kChromaDen)), kChromaDen);
+    mdm->white_point[1] = av_make_q(static_cast<int>(std::llround(meta.wy * kChromaDen)), kChromaDen);
+    mdm->has_primaries = 1;
+
+    const double max_l = std::clamp(meta.max_display_nits, 100.0, 10000.0);
+    const double min_l = std::clamp(meta.min_display_nits, 0.0001, 5.0);
+    mdm->max_luminance = av_make_q(static_cast<int>(std::llround(max_l * kLumDen)), kLumDen);
+    mdm->min_luminance = av_make_q(static_cast<int>(std::llround(min_l * kLumDen)), kLumDen);
+    mdm->has_luminance = 1;
+}
+
+void attach_hdr_codecpar_side_data(AVCodecParameters *par, const HdrMetadata &meta) noexcept {
+    if (!par) return;
+    size_t mdm_sz = 0;
+    if (AVMasteringDisplayMetadata *mdm = av_mastering_display_metadata_alloc_size(&mdm_sz)) {
+        fill_hdr_mdm(mdm, meta);
+        if (!av_packet_side_data_add(&par->coded_side_data, &par->nb_coded_side_data,
+                                     AV_PKT_DATA_MASTERING_DISPLAY_METADATA, mdm, mdm_sz, 0)) {
+            av_free(mdm);
+        }
+    }
+    if (meta.max_cll > 0 || meta.max_fall > 0) {
+        size_t cll_sz = 0;
+        if (AVContentLightMetadata *cll = av_content_light_metadata_alloc(&cll_sz)) {
+            cll->MaxCLL = meta.max_cll;
+            cll->MaxFALL = meta.max_fall;
+            if (!av_packet_side_data_add(&par->coded_side_data, &par->nb_coded_side_data,
+                                         AV_PKT_DATA_CONTENT_LIGHT_LEVEL, cll, cll_sz, 0)) {
+                av_free(cll);
+            }
+        }
+    }
+}
+
+void attach_hdr_frame_side_data(AVFrame *frame, const HdrMetadata &meta) noexcept {
+    if (!frame) return;
+    if (!av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA)) {
+        if (AVMasteringDisplayMetadata *mdm = av_mastering_display_metadata_create_side_data(frame)) {
+            fill_hdr_mdm(mdm, meta);
+        }
+    }
+    if ((meta.max_cll > 0 || meta.max_fall > 0) &&
+        !av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL)) {
+        if (AVContentLightMetadata *cll = av_content_light_metadata_create_side_data(frame)) {
+            cll->MaxCLL = meta.max_cll;
+            cll->MaxFALL = meta.max_fall;
+        }
+    }
+}
+
 }  // namespace
+
+SceneCutDetector::SceneCutDetector(uint32_t fps, uint32_t max_gop) noexcept
+    : min_gop_(std::max<uint32_t>(15u, fps / 2u)), max_gop_(max_gop) {}
+
+bool SceneCutDetector::update(const SceneStats &stats) noexcept {
+    if (!stats.valid || stats.total_blocks == 0u) {
+        ++frames_since_kf_;
+        if (max_gop_ > 0u && frames_since_kf_ >= max_gop_) {
+            frames_since_kf_ = 0;
+        }
+        return false;
+    }
+
+    const float inv_blocks = 1.0f / static_cast<float>(stats.total_blocks);
+    const float inv_grid = inv_blocks / 255.0f;
+
+    std::array<float, SceneStats::kGridCells> cur_grid{};
+    for (size_t i = 0; i < SceneStats::kGridCells; ++i) {
+        cur_grid[i] = static_cast<float>(stats.grid[i]) * inv_grid;
+    }
+    std::array<float, SceneStats::kHistBins> cur_hist{};
+    for (size_t b = 0; b < SceneStats::kHistBins; ++b) {
+        cur_hist[b] = static_cast<float>(stats.hist[b]) * inv_blocks;
+    }
+    std::array<float, SceneStats::kChromaBins> cur_cb{};
+    std::array<float, SceneStats::kChromaBins> cur_cr{};
+    for (size_t b = 0; b < SceneStats::kChromaBins; ++b) {
+        cur_cb[b] = static_cast<float>(stats.hist_cb[b]) * inv_blocks;
+        cur_cr[b] = static_cast<float>(stats.hist_cr[b]) * inv_blocks;
+    }
+
+    if (!has_prev_) {
+        prev_grid_ = cur_grid;
+        prev_hist_ = cur_hist;
+        prev_cb_ = cur_cb;
+        prev_cr_ = cur_cr;
+        has_prev_ = true;
+        frames_since_kf_ = 0;
+        last_score_ = 0.0f;
+        return false;
+    }
+
+    float grid_diff = 0.0f;
+    for (size_t i = 0; i < SceneStats::kGridCells; ++i) {
+        grid_diff += std::fabs(cur_grid[i] - prev_grid_[i]);
+    }
+    float hist_diff = 0.0f;
+    for (size_t b = 0; b < SceneStats::kHistBins; ++b) {
+        hist_diff += std::fabs(cur_hist[b] - prev_hist_[b]);
+    }
+    hist_diff *= 0.5f;
+
+    float cb_diff = 0.0f;
+    float cr_diff = 0.0f;
+    for (size_t b = 0; b < SceneStats::kChromaBins; ++b) {
+        cb_diff += std::fabs(cur_cb[b] - prev_cb_[b]);
+        cr_diff += std::fabs(cur_cr[b] - prev_cr_[b]);
+    }
+    const float chroma_diff = 0.25f * (cb_diff + cr_diff);  // Average TVD of Cb & Cr in [0, 1]
+
+    const float score = 0.55f * grid_diff + 0.25f * hist_diff + 0.20f * chroma_diff;
+    last_score_ = score;
+    prev_grid_ = cur_grid;
+    prev_hist_ = cur_hist;
+    prev_cb_ = cur_cb;
+    prev_cr_ = cur_cr;
+    ++frames_since_kf_;
+
+    // Sync with natural periodic encoder IDR so a cut immediately after a periodic IDR won't double-fire
+    if (max_gop_ > 0u && frames_since_kf_ >= max_gop_) {
+        frames_since_kf_ = 0;
+        ema_score_ = 0.88f * ema_score_ + 0.12f * score;
+        return false;
+    }
+
+    const bool adaptive_cut = (score >= 0.22f) && (score >= 2.6f * std::max(ema_score_, 0.03f));
+    const bool hard_cut = (score >= 0.45f) || (chroma_diff >= 0.55f);
+    if (frames_since_kf_ >= min_gop_ && (adaptive_cut || hard_cut)) {
+        frames_since_kf_ = 0;
+        ++cuts_detected_;
+        return true;
+    }
+
+    ema_score_ = 0.88f * ema_score_ + 0.12f * score;
+    return false;
+}
 
 struct VideoEncoder::Impl {
     Config cfg;
+    bool hdr_pq = false;
+    HdrMetadata hdr_meta{};
     AVFormatContext *fmt_ctx = nullptr;
     AVCodecContext *enc_ctx = nullptr;
     AVStream *stream = nullptr;
@@ -700,11 +851,15 @@ std::expected<std::unique_ptr<VideoEncoder>, std::string> VideoEncoder::open(
     uint32_t height,
     AVBufferRef *hw_device_ref,
     AVBufferRef *hw_frames_ref,
-    bool enable_audio) {
+    bool enable_audio,
+    bool hdr_pq,
+    const HdrMetadata *hdr_meta) {
     auto enc = std::unique_ptr<VideoEncoder>(new VideoEncoder());
     enc->impl_ = std::make_unique<Impl>();
     Impl *impl = enc->impl_.get();
     impl->cfg = cfg;
+    impl->hdr_pq = hdr_pq;
+    if (hdr_meta) impl->hdr_meta = *hdr_meta;
     impl->is_replay = (cfg.replay_seconds > 0);
 
     int err = avformat_alloc_output_context2(&impl->fmt_ctx, nullptr, nullptr, cfg.output_path.c_str());
@@ -756,15 +911,26 @@ std::expected<std::unique_ptr<VideoEncoder>, std::string> VideoEncoder::open(
         return std::unexpected("avcodec_alloc_context3 failed");
     }
 
+    const uint32_t auto_gop_sec = (!impl->is_replay && cfg.scene_cut) ? 4u : 2u;
     const int eff_idr = (cfg.idr_interval > 0)
         ? cfg.idr_interval
-        : static_cast<int>(std::max<uint32_t>(1u, cfg.fps) * 2u);
+        : static_cast<int>(std::max<uint32_t>(1u, cfg.fps) * auto_gop_sec);
     const int eff_qp = (cfg.qp >= 0) ? cfg.qp : (chosen_codec == Codec::Av1 ? 52 : 22);
     const int max_q = static_cast<int>(std::max<uint32_t>(1u, vcaps.max_quality_levels)) - 1;
     const int auto_q = (max_q <= 1) ? max_q : std::max(1, (max_q + 1) / 2);
     const int eff_quality = (cfg.quality >= 0) ? std::min(cfg.quality, max_q) : auto_q;
-    const int eff_b_depth = (!cfg.b_depth_explicit && vcaps.probed && !vcaps.supports_b_frames)
+    int eff_b_depth = (!cfg.b_depth_explicit && vcaps.probed && !vcaps.supports_b_frames)
         ? 1 : std::max(1, cfg.b_depth);
+    if (chosen_codec == Codec::Av1 && vcaps.probed &&
+        vcaps.max_active_refs > 0 && vcaps.max_active_refs <= 2 && eff_b_depth > 2) {
+        if (cfg.b_depth_explicit) {
+            std::cerr << std::format(
+                "[vkcap] Note: GPU AV1 encoder reports maxActiveReferencePictures={}; "
+                "clamping --b-depth from {} to 2 to avoid Vulkan Video DPB overflow.\n",
+                vcaps.max_active_refs, eff_b_depth);
+        }
+        eff_b_depth = 2;
+    }
 
     impl->enc_ctx->width = static_cast<int>(width);
     impl->enc_ctx->height = static_cast<int>(height);
@@ -775,10 +941,14 @@ std::expected<std::unique_ptr<VideoEncoder>, std::string> VideoEncoder::open(
     impl->enc_ctx->gop_size = eff_idr;
     impl->enc_ctx->max_b_frames = std::max(0, eff_b_depth - 1);
 
-    impl->enc_ctx->color_range = (cfg.color_range == ColorRange::Full) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
-    impl->enc_ctx->colorspace = (cfg.color_space == ColorSpace::Bt2020) ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
-    impl->enc_ctx->color_primaries = (cfg.color_space == ColorSpace::Bt2020) ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
-    impl->enc_ctx->color_trc = (cfg.color_space == ColorSpace::Bt2020) ? AVCOL_TRC_BT2020_10 : AVCOL_TRC_BT709;
+    const bool use_bt2020 = (cfg.color_space == ColorSpace::Bt2020) || hdr_pq;
+    impl->enc_ctx->color_range = (cfg.color_range == ColorRange::Full && !hdr_pq)
+        ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+    impl->enc_ctx->colorspace = use_bt2020 ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
+    impl->enc_ctx->color_primaries = use_bt2020 ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
+    impl->enc_ctx->color_trc = hdr_pq
+        ? AVCOL_TRC_SMPTE2084
+        : (use_bt2020 ? AVCOL_TRC_BT2020_10 : AVCOL_TRC_BT709);
     impl->enc_ctx->chroma_sample_location = AVCHROMA_LOC_LEFT;
 
     if (impl->fmt_ctx->oformat->flags & AVFMT_GLOBALHEADER) {
@@ -827,6 +997,9 @@ std::expected<std::unique_ptr<VideoEncoder>, std::string> VideoEncoder::open(
     av_dict_set_int(&opts, "idr_interval", eff_idr, 0);
     av_dict_set_int(&opts, "async_depth", cfg.async_depth, 0);
     av_dict_set_int(&opts, "b_depth", eff_b_depth, 0);
+    if (hdr_pq && (chosen_codec == Codec::Av1 || chosen_codec == Codec::Hevc)) {
+        av_dict_set(&opts, "units", "hdr", 0);
+    }
 
     err = avcodec_open2(impl->enc_ctx, codec, &opts);
     av_dict_free(&opts);
@@ -837,6 +1010,9 @@ std::expected<std::unique_ptr<VideoEncoder>, std::string> VideoEncoder::open(
     err = avcodec_parameters_from_context(impl->stream->codecpar, impl->enc_ctx);
     if (err < 0) {
         return std::unexpected(std::format("avcodec_parameters_from_context failed: {}", ff_err(err)));
+    }
+    if (hdr_pq) {
+        attach_hdr_codecpar_side_data(impl->stream->codecpar, impl->hdr_meta);
     }
     impl->stream->time_base = impl->enc_ctx->time_base;
     impl->stream->avg_frame_rate = impl->enc_ctx->framerate;
@@ -981,7 +1157,7 @@ std::expected<std::unique_ptr<VideoEncoder>, std::string> VideoEncoder::open(
     return enc;
 }
 
-std::expected<void, std::string> VideoEncoder::encode_frame(AVFrame *frame, int64_t pts_ticks) {
+std::expected<void, std::string> VideoEncoder::encode_frame(AVFrame *frame, int64_t pts_ticks, bool force_keyframe) {
     if (impl_->finished) {
         return std::unexpected("Encoder already finished");
     }
@@ -992,6 +1168,16 @@ std::expected<void, std::string> VideoEncoder::encode_frame(AVFrame *frame, int6
         impl_->last_pts = pts_ticks;
         frame->pts = pts_ticks;
         frame->duration = 1;
+        if (force_keyframe) {
+            frame->pict_type = AV_PICTURE_TYPE_I;
+            frame->flags |= AV_FRAME_FLAG_KEY;
+        } else {
+            frame->pict_type = AV_PICTURE_TYPE_NONE;
+            frame->flags &= ~AV_FRAME_FLAG_KEY;
+        }
+        if (impl_->hdr_pq) {
+            attach_hdr_frame_side_data(frame, impl_->hdr_meta);
+        }
         impl_->frames_submitted.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -1098,6 +1284,11 @@ Codec VideoEncoder::active_codec() const noexcept {
     return impl_->cfg.codec;
 }
 
+uint32_t VideoEncoder::effective_idr_interval() const noexcept {
+    return (impl_->enc_ctx && impl_->enc_ctx->gop_size > 0)
+        ? static_cast<uint32_t>(impl_->enc_ctx->gop_size) : 0u;
+}
+
 bool VideoEncoder::replay_mode() const noexcept {
     return impl_->is_replay;
 }
@@ -1187,6 +1378,9 @@ std::expected<std::string, std::string> VideoEncoder::save_replay_async(std::str
     if (!job.v_par || avcodec_parameters_from_context(job.v_par, impl_->enc_ctx) < 0) {
         Impl::free_save_job(job);
         return std::unexpected("Failed to copy replay video codec parameters");
+    }
+    if (impl_->hdr_pq) {
+        attach_hdr_codecpar_side_data(job.v_par, impl_->hdr_meta);
     }
     job.v_tb = impl_->enc_ctx->time_base;
     job.v_fps = impl_->enc_ctx->framerate;

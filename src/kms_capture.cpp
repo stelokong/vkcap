@@ -2,8 +2,10 @@
 #include "privileges.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
+#include <cmath>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
@@ -154,50 +156,208 @@ std::expected<KmsSurface, std::string> export_fb_to_surface_locked(int drm_fd, u
     return surf;
 }
 
-ColorPrimaries read_connector_edid_primaries(int drm_fd, uint32_t connector_id) {
-    ColorPrimaries out{};
+struct ConnectorColorInfo {
+    ColorPrimaries edid_primaries{};
+    HdrMetadata hdr_metadata{};
+};
+
+ConnectorColorInfo read_connector_color_info(int drm_fd, uint32_t connector_id) {
+    ConnectorColorInfo out{};
     drmModeObjectPropertiesPtr props = drmModeObjectGetProperties(drm_fd, connector_id, DRM_MODE_OBJECT_CONNECTOR);
     if (!props) return out;
 
     uint64_t edid_blob_id = 0;
+    uint64_t hdr_blob_id = 0;
     for (uint32_t i = 0; i < props->count_props; ++i) {
         drmModePropertyPtr p = drmModeGetProperty(drm_fd, props->props[i]);
         if (!p) continue;
         if (std::strcmp(p->name, "EDID") == 0) {
             edid_blob_id = props->prop_values[i];
-            drmModeFreeProperty(p);
-            break;
+        } else if (std::strcmp(p->name, "HDR_OUTPUT_METADATA") == 0) {
+            hdr_blob_id = props->prop_values[i];
         }
         drmModeFreeProperty(p);
     }
     drmModeFreeObjectProperties(props);
 
-    if (edid_blob_id == 0) return out;
-    drmModePropertyBlobPtr blob = drmModeGetPropertyBlob(drm_fd, static_cast<uint32_t>(edid_blob_id));
-    if (!blob) return out;
+    if (edid_blob_id != 0) {
+        drmModePropertyBlobPtr blob = drmModeGetPropertyBlob(drm_fd, static_cast<uint32_t>(edid_blob_id));
+        if (blob) {
+            if (blob->length >= 128 && blob->data != nullptr) {
+                const auto *d = static_cast<const uint8_t *>(blob->data);
+                // Verify EDID header 00 FF FF FF FF FF FF 00
+                if (d[0] == 0x00 && d[1] == 0xFF && d[6] == 0xFF && d[7] == 0x00) {
+                    auto &p = out.edid_primaries;
+                    const uint8_t rg_lsb = d[25];
+                    const uint8_t bw_lsb = d[26];
+                    p.rx = static_cast<double>((static_cast<uint32_t>(d[27]) << 2) | ((rg_lsb >> 6) & 3u)) / 1024.0;
+                    p.ry = static_cast<double>((static_cast<uint32_t>(d[28]) << 2) | ((rg_lsb >> 4) & 3u)) / 1024.0;
+                    p.gx = static_cast<double>((static_cast<uint32_t>(d[29]) << 2) | ((rg_lsb >> 2) & 3u)) / 1024.0;
+                    p.gy = static_cast<double>((static_cast<uint32_t>(d[30]) << 2) | ((rg_lsb >> 0) & 3u)) / 1024.0;
+                    p.bx = static_cast<double>((static_cast<uint32_t>(d[31]) << 2) | ((bw_lsb >> 6) & 3u)) / 1024.0;
+                    p.by = static_cast<double>((static_cast<uint32_t>(d[32]) << 2) | ((bw_lsb >> 4) & 3u)) / 1024.0;
+                    p.wx = static_cast<double>((static_cast<uint32_t>(d[33]) << 2) | ((bw_lsb >> 2) & 3u)) / 1024.0;
+                    p.wy = static_cast<double>((static_cast<uint32_t>(d[34]) << 2) | ((bw_lsb >> 0) & 3u)) / 1024.0;
+                    if (p.rx > 0.4 && p.ry > 0.2 && p.gx > 0.1 && p.gy > 0.4 &&
+                        p.bx > 0.05 && p.by > 0.01 && p.wx > 0.2 && p.wy > 0.2) {
+                        p.valid = true;
+                    }
+                }
+            }
+            drmModeFreePropertyBlob(blob);
+        }
+    }
 
-    if (blob->length >= 128 && blob->data != nullptr) {
-        const auto *d = static_cast<const uint8_t *>(blob->data);
-        // Verify EDID header 00 FF FF FF FF FF FF 00
-        if (d[0] == 0x00 && d[1] == 0xFF && d[6] == 0xFF && d[7] == 0x00) {
-            const uint8_t rg_lsb = d[25];
-            const uint8_t bw_lsb = d[26];
-            out.rx = static_cast<double>((static_cast<uint32_t>(d[27]) << 2) | ((rg_lsb >> 6) & 3u)) / 1024.0;
-            out.ry = static_cast<double>((static_cast<uint32_t>(d[28]) << 2) | ((rg_lsb >> 4) & 3u)) / 1024.0;
-            out.gx = static_cast<double>((static_cast<uint32_t>(d[29]) << 2) | ((rg_lsb >> 2) & 3u)) / 1024.0;
-            out.gy = static_cast<double>((static_cast<uint32_t>(d[30]) << 2) | ((rg_lsb >> 0) & 3u)) / 1024.0;
-            out.bx = static_cast<double>((static_cast<uint32_t>(d[31]) << 2) | ((bw_lsb >> 6) & 3u)) / 1024.0;
-            out.by = static_cast<double>((static_cast<uint32_t>(d[32]) << 2) | ((bw_lsb >> 4) & 3u)) / 1024.0;
-            out.wx = static_cast<double>((static_cast<uint32_t>(d[33]) << 2) | ((bw_lsb >> 2) & 3u)) / 1024.0;
-            out.wy = static_cast<double>((static_cast<uint32_t>(d[34]) << 2) | ((bw_lsb >> 0) & 3u)) / 1024.0;
-            if (out.rx > 0.4 && out.ry > 0.2 && out.gx > 0.1 && out.gy > 0.4 &&
-                out.bx > 0.05 && out.by > 0.01 && out.wx > 0.2 && out.wy > 0.2) {
-                out.valid = true;
+    if (hdr_blob_id != 0) {
+        drmModePropertyBlobPtr blob = drmModeGetPropertyBlob(drm_fd, static_cast<uint32_t>(hdr_blob_id));
+        if (blob) {
+            if (blob->length >= sizeof(hdr_output_metadata) && blob->data != nullptr) {
+                hdr_output_metadata hm{};
+                std::memcpy(&hm, blob->data, sizeof(hm));
+                // HDMI_STATIC_METADATA_TYPE1 == 0; HDMI_EOTF_SMPTE_ST2084 == 2
+                if (hm.metadata_type == 0 && hm.hdmi_metadata_type1.eotf == 2) {
+                    const auto &m = hm.hdmi_metadata_type1;
+                    auto &dst = out.hdr_metadata;
+                    dst.active = true;
+                    dst.eotf = m.eotf;
+
+                    // Decode 3 primaries (units of 0.00002) and classify R/G/B by CIE coordinates
+                    // so both RGB (CTA-861-G) and GBR (SMPTE ST 2086) compositor orderings work cleanly.
+                    std::array<std::pair<double, double>, 3> pts{};
+                    bool all_nonzero = true;
+                    for (int k = 0; k < 3; ++k) {
+                        pts[k].first = static_cast<double>(m.display_primaries[k].x) * 0.00002;
+                        pts[k].second = static_cast<double>(m.display_primaries[k].y) * 0.00002;
+                        if (pts[k].first <= 0.001 && pts[k].second <= 0.001) all_nonzero = false;
+                    }
+                    const double wx = static_cast<double>(m.white_point.x) * 0.00002;
+                    const double wy = static_cast<double>(m.white_point.y) * 0.00002;
+                    if (all_nonzero && wx > 0.2 && wy > 0.2) {
+                        int r_idx = 0, g_idx = 0;
+                        for (int k = 1; k < 3; ++k) {
+                            if (pts[k].first > pts[r_idx].first) r_idx = k;
+                            if (pts[k].second > pts[g_idx].second) g_idx = k;
+                        }
+                        if (r_idx != g_idx) {
+                            int b_idx = 3 - r_idx - g_idx;
+                            dst.rx = pts[r_idx].first; dst.ry = pts[r_idx].second;
+                            dst.gx = pts[g_idx].first; dst.gy = pts[g_idx].second;
+                            dst.bx = pts[b_idx].first; dst.by = pts[b_idx].second;
+                            dst.wx = wx; dst.wy = wy;
+                            dst.has_primaries = true;
+                        }
+                    }
+                    if (m.max_display_mastering_luminance > 0) {
+                        dst.max_display_nits = static_cast<double>(m.max_display_mastering_luminance);
+                    }
+                    if (m.min_display_mastering_luminance > 0) {
+                        dst.min_display_nits = static_cast<double>(m.min_display_mastering_luminance) * 0.0001;
+                    }
+                    if (m.max_cll > 0) dst.max_cll = m.max_cll;
+                    if (m.max_fall > 0) dst.max_fall = m.max_fall;
+                }
+            }
+            drmModeFreePropertyBlob(blob);
+        }
+    }
+    return out;
+}
+
+bool read_drm_lut_blob(int drm_fd, uint64_t blob_id, CrtcColorLut &out) {
+    out = {};
+    if (blob_id == 0) return false;
+    drmModePropertyBlobPtr blob = drmModeGetPropertyBlob(drm_fd, static_cast<uint32_t>(blob_id));
+    if (!blob) return false;
+    bool non_identity = false;
+    if (blob->data && blob->length >= 2 * sizeof(drm_color_lut)) {
+        const size_t n = blob->length / sizeof(drm_color_lut);
+        if (n >= 2 && n <= 16384) {
+            const auto *lut = static_cast<const drm_color_lut *>(blob->data);
+            const double inv_n1 = 65535.0 / static_cast<double>(n - 1);
+            for (size_t i = 0; i < n; ++i) {
+                const double expect = static_cast<double>(i) * inv_n1;
+                if (std::fabs(static_cast<double>(lut[i].red) - expect) > 8.0 ||
+                    std::fabs(static_cast<double>(lut[i].green) - expect) > 8.0 ||
+                    std::fabs(static_cast<double>(lut[i].blue) - expect) > 8.0) {
+                    non_identity = true;
+                    break;
+                }
+            }
+            if (non_identity) {
+                out.size = static_cast<uint32_t>(n);
+                out.rgba.resize(n * 4);
+                for (size_t i = 0; i < n; ++i) {
+                    out.rgba[i * 4 + 0] = lut[i].red;
+                    out.rgba[i * 4 + 1] = lut[i].green;
+                    out.rgba[i * 4 + 2] = lut[i].blue;
+                    out.rgba[i * 4 + 3] = 0xFFFFu;
+                }
             }
         }
     }
     drmModeFreePropertyBlob(blob);
-    return out;
+    return non_identity;
+}
+
+bool read_drm_ctm_blob(int drm_fd, uint64_t blob_id, std::array<float, 9> &out) {
+    out = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    if (blob_id == 0) return false;
+    drmModePropertyBlobPtr blob = drmModeGetPropertyBlob(drm_fd, static_cast<uint32_t>(blob_id));
+    if (!blob) return false;
+    bool non_identity = false;
+    if (blob->data && blob->length >= sizeof(drm_color_ctm)) {
+        drm_color_ctm ctm{};
+        std::memcpy(&ctm, blob->data, sizeof(ctm));
+        for (size_t i = 0; i < 9; ++i) {
+            const float v = static_cast<float>(decode_drm_ctm_s31_32(ctm.matrix[i]));
+            out[i] = v;
+            const float expected = ((i % 4) == 0) ? 1.0f : 0.0f;
+            if (std::fabs(v - expected) > 1e-4f) non_identity = true;
+        }
+    }
+    drmModeFreePropertyBlob(blob);
+    return non_identity;
+}
+
+double pq_eotf_nits(double v) noexcept {
+    constexpr double kM1 = 0.1593017578125;
+    constexpr double kM2 = 78.84375;
+    constexpr double kC1 = 0.8359375;
+    constexpr double kC2 = 18.8515625;
+    constexpr double kC3 = 18.6875;
+    const double vp = std::clamp(v, 0.0, 1.0);
+    if (vp <= 0.0) return 0.0;
+    const double np = std::pow(vp, 1.0 / kM2);
+    const double num = std::max(np - kC1, 0.0);
+    const double den = std::max(kC2 - kC3 * np, 1e-9);
+    return std::pow(num / den, 1.0 / kM1) * 10000.0;
+}
+
+double probe_crtc_gamma_lut_peak_nits(int drm_fd, uint32_t crtc_id, bool &out_has_lut) {
+    out_has_lut = false;
+    if (crtc_id == 0) return 0.0;
+    drmModeObjectPropertiesPtr props = drmModeObjectGetProperties(drm_fd, crtc_id, DRM_MODE_OBJECT_CRTC);
+    if (!props) return 0.0;
+    uint64_t gamma_blob_id = 0;
+    for (uint32_t i = 0; i < props->count_props; ++i) {
+        drmModePropertyPtr p = drmModeGetProperty(drm_fd, props->props[i]);
+        if (!p) continue;
+        if (std::strcmp(p->name, "GAMMA_LUT") == 0) {
+            gamma_blob_id = props->prop_values[i];
+        }
+        drmModeFreeProperty(p);
+    }
+    drmModeFreeObjectProperties(props);
+    if (gamma_blob_id == 0) return 0.0;
+
+    CrtcColorLut lut{};
+    if (!read_drm_lut_blob(drm_fd, gamma_blob_id, lut) || !lut.active()) {
+        return 0.0;
+    }
+    out_has_lut = true;
+    const size_t base = static_cast<size_t>(lut.size - 1) * 4;
+    const uint16_t max_ch = std::max({lut.rgba[base + 0], lut.rgba[base + 1], lut.rgba[base + 2]});
+    return pq_eotf_nits(static_cast<double>(max_ch) / 65535.0);
 }
 
 std::string to_lower(std::string s) {
@@ -224,6 +384,18 @@ struct KmsCapture::Impl {
     uint32_t prop_cursor_y = 0;
     uint32_t prop_cursor_w = 0;
     uint32_t prop_cursor_h = 0;
+
+    // Cached CRTC color pipeline property IDs (DEGAMMA_LUT / CTM / GAMMA_LUT) for HDR10 LUT offloading
+    bool track_crtc_color = false;
+    uint32_t prop_conn_hdr_meta = 0;
+    uint32_t prop_crtc_degamma = 0;
+    uint32_t prop_crtc_ctm = 0;
+    uint32_t prop_crtc_gamma = 0;
+    uint64_t crtc_color_gen = 0;
+    uint64_t last_degamma_id = UINT64_MAX;
+    uint64_t last_ctm_id = UINT64_MAX;
+    uint64_t last_gamma_id = UINT64_MAX;
+    std::shared_ptr<const CrtcColorState> cached_crtc_color{};
 
     // Cached cursor surface export (cursor fb_id rarely changes; avoids per-frame GETFB2 + PRIME ioctls)
     uint32_t cached_cursor_fb_id = 0;
@@ -311,7 +483,20 @@ std::expected<std::vector<KmsDisplayInfo>, std::string> KmsCapture::enumerate_di
                             info.refresh_hz = (static_cast<double>(crtc->mode.clock) * 1000.0) /
                                               (static_cast<double>(crtc->mode.htotal) * crtc->mode.vtotal);
                         }
-                        info.edid_primaries = read_connector_edid_primaries(fd, conn->connector_id);
+                        const auto cinfo = read_connector_color_info(fd, conn->connector_id);
+                        info.edid_primaries = cinfo.edid_primaries;
+                        info.hdr_metadata = cinfo.hdr_metadata;
+                        if (info.hdr_metadata.active) {
+                            bool has_gamma_lut = false;
+                            const double lut_peak = probe_crtc_gamma_lut_peak_nits(fd, crtc->crtc_id, has_gamma_lut);
+                            info.hdr_metadata.crtc_gamma_lut_active = has_gamma_lut;
+                            if (has_gamma_lut && lut_peak > info.hdr_metadata.max_display_nits + 1.0 && lut_peak <= 10000.0) {
+                                info.hdr_metadata.max_display_nits = std::round(lut_peak);
+                                info.hdr_metadata.max_cll = std::max<uint32_t>(
+                                    info.hdr_metadata.max_cll,
+                                    static_cast<uint32_t>(std::lround(lut_peak)));
+                            }
+                        }
 
                         if (pres) {
                             for (uint32_t pi = 0; pi < pres->count_planes; ++pi) {
@@ -423,6 +608,40 @@ std::expected<std::unique_ptr<KmsCapture>, std::string> KmsCapture::open(const C
                 else if (std::strcmp(p->name, "CRTC_Y") == 0) impl->prop_cursor_y = props->props[i];
                 else if (std::strcmp(p->name, "CRTC_W") == 0) impl->prop_cursor_w = props->props[i];
                 else if (std::strcmp(p->name, "CRTC_H") == 0) impl->prop_cursor_h = props->props[i];
+                drmModeFreeProperty(p);
+            }
+            drmModeFreeObjectProperties(props);
+        }
+    }
+
+    if (impl->display.connector_id != 0) {
+        drmModeObjectPropertiesPtr props = drmModeObjectGetProperties(
+            impl->drm_fd, impl->display.connector_id, DRM_MODE_OBJECT_CONNECTOR);
+        if (props) {
+            for (uint32_t i = 0; i < props->count_props; ++i) {
+                drmModePropertyPtr p = drmModeGetProperty(impl->drm_fd, props->props[i]);
+                if (!p) continue;
+                if (std::strcmp(p->name, "HDR_OUTPUT_METADATA") == 0) {
+                    impl->prop_conn_hdr_meta = props->props[i];
+                }
+                drmModeFreeProperty(p);
+            }
+            drmModeFreeObjectProperties(props);
+        }
+    }
+
+    impl->track_crtc_color = (cfg.hdr == HdrMode::Pq) ||
+                             (cfg.hdr == HdrMode::Auto && impl->display.hdr_metadata.active);
+    if (impl->track_crtc_color && impl->display.crtc_id != 0) {
+        drmModeObjectPropertiesPtr props = drmModeObjectGetProperties(
+            impl->drm_fd, impl->display.crtc_id, DRM_MODE_OBJECT_CRTC);
+        if (props) {
+            for (uint32_t i = 0; i < props->count_props; ++i) {
+                drmModePropertyPtr p = drmModeGetProperty(impl->drm_fd, props->props[i]);
+                if (!p) continue;
+                if (std::strcmp(p->name, "DEGAMMA_LUT") == 0) impl->prop_crtc_degamma = props->props[i];
+                else if (std::strcmp(p->name, "CTM") == 0) impl->prop_crtc_ctm = props->props[i];
+                else if (std::strcmp(p->name, "GAMMA_LUT") == 0) impl->prop_crtc_gamma = props->props[i];
                 drmModeFreeProperty(p);
             }
             drmModeFreeObjectProperties(props);
@@ -549,9 +768,73 @@ std::expected<KmsFrame, std::string> KmsCapture::grab_frame_dedup(uint64_t vblan
         }
     }
 
+    // 2b. In HDR10 mode, poll CRTC DEGAMMA_LUT / CTM / GAMMA_LUT blob IDs (0 allocs when unchanged)
+    uint64_t crtc_degamma_id = 0, crtc_ctm_id = 0, crtc_gamma_id = 0;
+    bool crtc_color_changed = false;
+    if (impl_->track_crtc_color && impl_->display.crtc_id != 0 &&
+        (impl_->prop_crtc_degamma || impl_->prop_crtc_ctm || impl_->prop_crtc_gamma)) {
+        uint32_t prop_ids[64]{};
+        uint64_t prop_vals[64]{};
+        drm_mode_obj_get_properties req{};
+        req.obj_id = impl_->display.crtc_id;
+        req.obj_type = DRM_MODE_OBJECT_CRTC;
+        req.count_props = 64;
+        req.props_ptr = reinterpret_cast<uintptr_t>(prop_ids);
+        req.prop_values_ptr = reinterpret_cast<uintptr_t>(prop_vals);
+        auto scan_crtc = [&](const uint32_t *ids, const uint64_t *vals, uint32_t n) {
+            for (uint32_t i = 0; i < n; ++i) {
+                if (ids[i] == impl_->prop_crtc_degamma) crtc_degamma_id = vals[i];
+                else if (ids[i] == impl_->prop_crtc_ctm) crtc_ctm_id = vals[i];
+                else if (ids[i] == impl_->prop_crtc_gamma) crtc_gamma_id = vals[i];
+            }
+        };
+        if (::ioctl(impl_->drm_fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &req) == 0) {
+            if (req.count_props <= 64u) {
+                scan_crtc(prop_ids, prop_vals, req.count_props);
+            } else {
+                std::vector<uint32_t> dyn_ids(req.count_props);
+                std::vector<uint64_t> dyn_vals(req.count_props);
+                req.props_ptr = reinterpret_cast<uintptr_t>(dyn_ids.data());
+                req.prop_values_ptr = reinterpret_cast<uintptr_t>(dyn_vals.data());
+                if (::ioctl(impl_->drm_fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &req) == 0) {
+                    scan_crtc(dyn_ids.data(), dyn_vals.data(),
+                              std::min<uint32_t>(req.count_props, static_cast<uint32_t>(dyn_ids.size())));
+                }
+            }
+        }
+        if (!impl_->cached_crtc_color ||
+            crtc_degamma_id != impl_->last_degamma_id ||
+            crtc_ctm_id != impl_->last_ctm_id ||
+            crtc_gamma_id != impl_->last_gamma_id) {
+            crtc_color_changed = true;
+            auto st = std::make_shared<CrtcColorState>();
+            st->generation = ++impl_->crtc_color_gen;
+            st->degamma_blob_id = crtc_degamma_id;
+            st->ctm_blob_id = crtc_ctm_id;
+            st->gamma_blob_id = crtc_gamma_id;
+            st->has_degamma = read_drm_lut_blob(impl_->drm_fd, crtc_degamma_id, st->degamma_lut);
+            st->has_ctm = read_drm_ctm_blob(impl_->drm_fd, crtc_ctm_id, st->ctm);
+            st->has_gamma = read_drm_lut_blob(impl_->drm_fd, crtc_gamma_id, st->gamma_lut);
+            impl_->cached_crtc_color = std::move(st);
+            impl_->last_degamma_id = crtc_degamma_id;
+            impl_->last_ctm_id = crtc_ctm_id;
+            impl_->last_gamma_id = crtc_gamma_id;
+            if (impl_->cfg.verbose) {
+                std::cerr << std::format(
+                    "[kms] CRTC color pipeline updated: degamma={} ({} entries), ctm={}, gamma={} ({} entries)\n",
+                    impl_->cached_crtc_color->has_degamma ? "on" : "off",
+                    impl_->cached_crtc_color->degamma_lut.size,
+                    impl_->cached_crtc_color->has_ctm ? "on" : "off",
+                    impl_->cached_crtc_color->has_gamma ? "on" : "off",
+                    impl_->cached_crtc_color->gamma_lut.size);
+            }
+        }
+    }
+
     // Zero-ioctl duplicate-frame fast-path: if the CRTC vblank sequence has not advanced since
-    // our last grab AND primary fb_id + plane rect + cursor state are identical, no scanout flip occurred.
-    if (vblank_seq != 0 &&
+    // our last grab AND primary fb_id + plane rect + cursor state + CRTC LUT are identical, no flip occurred.
+    if (!crtc_color_changed &&
+        vblank_seq != 0 &&
         vblank_seq == impl_->last_vblank_seq &&
         fb_id == impl_->last_primary_fb_id &&
         p_src_x == impl_->last_primary_src_x &&
@@ -673,6 +956,8 @@ std::expected<KmsFrame, std::string> KmsCapture::grab_frame_dedup(uint64_t vblan
         }
     }
 
+    frame.crtc_color = impl_->cached_crtc_color;
+
     impl_->last_vblank_seq = vblank_seq;
     impl_->last_primary_fb_id = fb_id;
     impl_->last_primary_src_x = p_src_x;
@@ -717,6 +1002,56 @@ std::optional<double> KmsCapture::query_refresh_hz() const noexcept {
                (static_cast<double>(crtc.mode.htotal) * crtc.mode.vtotal);
     }
     return std::nullopt;
+}
+
+std::optional<bool> KmsCapture::query_hdr_active() const noexcept {
+    if (!impl_ || impl_->drm_fd < 0 || impl_->display.connector_id == 0 || impl_->prop_conn_hdr_meta == 0) {
+        return std::nullopt;
+    }
+    uint32_t prop_ids[64]{};
+    uint64_t prop_vals[64]{};
+    drm_mode_obj_get_properties req{};
+    req.obj_id = impl_->display.connector_id;
+    req.obj_type = DRM_MODE_OBJECT_CONNECTOR;
+    req.count_props = 64;
+    req.props_ptr = reinterpret_cast<uintptr_t>(prop_ids);
+    req.prop_values_ptr = reinterpret_cast<uintptr_t>(prop_vals);
+    uint64_t blob_id = 0;
+    auto find_blob = [&](const uint32_t *ids, const uint64_t *vals, uint32_t n) {
+        for (uint32_t i = 0; i < n; ++i) {
+            if (ids[i] == impl_->prop_conn_hdr_meta) {
+                blob_id = vals[i];
+                break;
+            }
+        }
+    };
+    if (::ioctl(impl_->drm_fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &req) != 0) {
+        return std::nullopt;
+    }
+    if (req.count_props <= 64u) {
+        find_blob(prop_ids, prop_vals, req.count_props);
+    } else {
+        std::vector<uint32_t> dyn_ids(req.count_props);
+        std::vector<uint64_t> dyn_vals(req.count_props);
+        req.props_ptr = reinterpret_cast<uintptr_t>(dyn_ids.data());
+        req.prop_values_ptr = reinterpret_cast<uintptr_t>(dyn_vals.data());
+        if (::ioctl(impl_->drm_fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &req) != 0) {
+            return std::nullopt;
+        }
+        find_blob(dyn_ids.data(), dyn_vals.data(),
+                  std::min<uint32_t>(req.count_props, static_cast<uint32_t>(dyn_ids.size())));
+    }
+    if (blob_id == 0) return false;
+    drmModePropertyBlobPtr blob = drmModeGetPropertyBlob(impl_->drm_fd, static_cast<uint32_t>(blob_id));
+    if (!blob) return false;
+    bool active = false;
+    if (blob->length >= sizeof(hdr_output_metadata) && blob->data != nullptr) {
+        hdr_output_metadata hm{};
+        std::memcpy(&hm, blob->data, sizeof(hm));
+        active = (hm.metadata_type == 0 && hm.hdmi_metadata_type1.eotf == 2);
+    }
+    drmModeFreePropertyBlob(blob);
+    return active;
 }
 
 const KmsDisplayInfo &KmsCapture::display() const noexcept {

@@ -2,7 +2,7 @@
 
 `vkcap` is a compositor-independent, zero-copy Linux screen and audio recorder designed for maximum performance, minimal game interference, and accurate colors.
 
-It captures the active display scanout framebuffer directly from Linux **DRM/KMS**, composites the hardware mouse cursor on the GPU, supports opt-in wide-gamut display color correction from the monitor's EDID (or P3/BT.2020), converts RGB → YUV (`NV12` or 10-bit `P010`) in a specialized low-priority Vulkan compute shader, captures low-latency system and microphone audio via **PipeWire**, and encodes directly on the GPU via **Vulkan Video** (`AV1`, `HEVC`, or `H.264`) into `.mkv`, `.mp4`, `.webm`, or `.ivf`.
+It captures the active display scanout framebuffer directly from Linux **DRM/KMS**, composites the hardware mouse cursor on the GPU (with nit-mapped SDR→HDR10 cursor compositing), supports **native HDR10 (ST.2084 PQ + BT.2020 + static metadata)** and opt-in wide-gamut display color correction from the monitor's EDID (or P3/BT.2020), converts RGB → YUV (`NV12` or 10-bit `P010`) in a specialized low-priority Vulkan compute shader with optional **SharpYUV linear-light chroma refinement**, **FidelityFX CAS sharpening** on downscales, and **zero-stall GPU scene-cut detection**, captures low-latency system and microphone audio via **PipeWire**, and encodes directly on the GPU via **Vulkan Video** (`AV1`, `HEVC`, or `H.264`) into `.mkv`, `.mp4`, `.webm`, or `.ivf`.
 
 Because video capture bypasses PipeWire Screencast and `xdg-desktop-portal` entirely, it **never stalls or interferes with the desktop compositor** and works identically under Wayland (KDE Plasma, Sway, Hyprland, GNOME), X11, gamescope, and fullscreen direct-scanout games.
 
@@ -98,13 +98,13 @@ Reference values at **1440p @ ≥120 Hz on a 4-level AV1 GPU with B-frames (e.g.
 
 | Profile | Intended Use | Reference Parameters (1440p AV1) |
 | :--- | :--- | :--- |
-| `default` | Near-native quality, bounded bitrate (recommended default) | 60 fps, AV1, 8-bit NV12 + IGN dither, **VBR 20M (max 32M)**, `B-depth 2`, `quality=2`, `hq` |
-| `gameplay` | High-framerate gameplay | 120 fps, AV1, 8-bit NV12 + IGN dither, **VBR 35M (max 55M)**, `quality=1`, `hq` |
-| `gameplay-10bit` | 10-bit high-framerate gameplay (zero banding) | 120 fps, AV1, 10-bit P010, **VBR 40M (max 60M)**, `quality=1`, `hq` |
-| `master` | Archival / editing master (uncapped CQP) | 60 fps, AV1, 10-bit P010, **CQP 36** (`18` HEVC/H.264), `B-depth 2`, `quality=3`, `hq` |
-| `compact` | Small files for Discord / sharing / long sessions | 60 fps, AV1, 8-bit NV12 + IGN dither, **VBR 8M (max 12M)**, 4s GOP, `B-depth 2`, `quality=2`, `hq` |
-| `desktop` | Crisp UI, text, and tutorials at low bitrate | 60 fps, AV1, 8-bit NV12 + IGN dither, **CQP 62** (`26` HEVC/H.264), 4s GOP, `B-depth 2`, `content=desktop` |
-| `low-latency` | Minimum GPU/encoder footprint for max game FPS | 60 fps, AV1, 8-bit NV12 + IGN dither, **VBR 18M (max 28M)**, `quality=0`, `ll`, `async_depth=2` |
+| `default` | Near-native quality, bounded bitrate (recommended default) | 60 fps, AV1, 8-bit NV12 + IGN dither, **VBR 20M (max 32M)**, `B-depth 2`, `quality=2`, `hq`, `scene-cut` |
+| `gameplay` | High-framerate gameplay | 120 fps, AV1, 8-bit NV12 + IGN dither, **VBR 35M (max 55M)**, `B-depth 2`, `quality=1`, `hq`, `scene-cut` |
+| `gameplay-10bit` | 10-bit high-framerate gameplay (zero banding) | 120 fps, AV1, 10-bit P010, **VBR 40M (max 60M)**, `B-depth 2`, `quality=1`, `hq`, `scene-cut` |
+| `master` | Archival / editing master (uncapped CQP) | 60 fps, AV1, 10-bit P010, **CQP 36** (`18` HEVC/H.264), `B-depth 2`, `quality=3`, `hq`, `sharp-chroma`, `scene-cut` |
+| `compact` | Small files for Discord / sharing / long sessions | 60 fps, AV1, 8-bit NV12 + IGN dither, **VBR 8M (max 12M)**, 4s GOP, `B-depth 2`, `quality=2`, `hq`, `scene-cut` |
+| `desktop` | Crisp UI, text, and tutorials at low bitrate | 60 fps, AV1, 8-bit NV12 + IGN dither, **CQP 62** (`26` HEVC/H.264), 4s GOP, `B-depth 2`, `content=desktop`, `sharp-chroma`, `scene-cut` |
+| `low-latency` | Minimum GPU/encoder footprint for max game FPS | 60 fps, AV1, 8-bit NV12 + IGN dither, **VBR 18M (max 28M)**, `quality=0`, `ll`, `async_depth=2`, no scene-cut |
 
 ### Common CLI Examples
 ```bash
@@ -145,6 +145,12 @@ Reference values at **1440p @ ≥120 Hz on a 4-level AV1 GPU with B-frames (e.g.
 
 # Opt in to wide-gamut color correction (e.g. color-managed wide-gamut display via EDID)
 ./build/vkcap -D DP-1 --input-gamut edid -o ~/Videos/clip.mkv
+
+# Native HDR10 (ST.2084 PQ BT.2020 + static metadata): auto-detects DRM HDR_OUTPUT_METADATA
+./build/vkcap -D DP-1 --hdr auto -p gameplay-10bit -o ~/Videos/hdr_clip.mkv
+
+# Downscale 4K -> 1080p with subtle FidelityFX CAS sharpening & SharpYUV crisp colored text
+./build/vkcap -D DP-1 -s 1080p --sharpen 0.35 --sharp-chroma -o ~/Videos/crisp_1080p.mkv
 ```
 
 While recording, `vkcap` prints a live single-line status bar with elapsed time, framerate, frame count, drops, bitrate, file size, and hardware GPU compute time (`vkCmdWriteTimestamp2`):
@@ -193,6 +199,12 @@ While recording, `vkcap` prints a live single-line status bar with elapsed time,
 | `--b-depth <1..8>` | auto (`2` / `1`) | Max B-frame reference depth (auto `2` on quality profiles when GPU supports B-frames) |
 | `--device <index>` | auto-matched | Vulkan physical device index (auto-matches KMS card on multi-GPU systems) |
 | `--input-gamut <g>` | `srgb` | Input framebuffer gamut (`srgb` passthrough by default; opt-in correction: `edid`, `auto`, `p3`, `bt2020`) |
+| `--hdr <mode>` | `auto` | Native HDR10 (`ST.2084 PQ`, 10-bit `P010`, `BT.2020`, SMPTE ST 2086/MaxCLL): `auto` (detect DRM `HDR_OUTPUT_METADATA`), `off` (force SDR), or `pq` (force HDR10); automatically replicates DRM CRTC `DEGAMMA_LUT`/`CTM`/`GAMMA_LUT` (e.g. KWin KMS offloading) and handles FP16 scRGB & 10-bit PQ direct-scanout seamlessly |
+| `--hdr-sdr-nits <n>` | `203` | Reference SDR white level in nits (`10..1000`) for compositing SDR hardware cursors onto HDR10 |
+| `--hdr-scrgb-nits <n>` | `80` | Linear FP16 scRGB `1.0` reference luminance in nits (`10..1000`) for HDR10 conversion |
+| `--sharp-chroma` / `--no-sharp-chroma` | on for `desktop`/`master` | SharpYUV-style iterative linear-light 4:2:0 chroma + luma refinement for razor-sharp colored text & HUDs |
+| `--sharpen <0..1>` | `0.0` | Opt-in FidelityFX CAS sharpening on downscales (`0.0` = off, recommended `0.25..0.5` when scaling) |
+| `--scene-cut` / `--no-scene-cut` | on (off for `low-latency`) | Zero-stall GPU scene-cut detection (`16×9` luma grid + 64-bin histogram) that forces immediate IDR keyframes on scene cuts |
 | `--color-range <r>` | `limited` | `limited` (`tv`) or `full` (`pc`) |
 | `--color-space <cs>` | `bt709` | Output color space: `bt709` or `bt2020` |
 | `--no-dither` | off | Disable static spatial IGN dithering for 8-bit NV12 |
@@ -211,7 +223,7 @@ While recording, `vkcap` prints a live single-line status bar with elapsed time,
 - **Per-application audio capture / separate audio tracks**: Captures all desktop audio via the PipeWire sink monitor and mixes it with the optional microphone into a single stereo track.
 - **Live network streaming (RTMP / SRT / WHIP)**: Local file recording and instant replay only (`.mkv`, `.mp4`, `.webm`, `.ivf`).
 - **Portrait / rotated display un-rotation**: Captures scanout planes in native orientation (`rotation` plane property is not yet applied).
-- **HDR10 PQ / HLG tone-mapping or HDR static metadata passthrough**: Color management targets SDR output (`BT.709` or `BT.2020` with matching Rec.2020 OETF), including linear FP16 scRGB (`ABGR16161616F`) scanout support and opt-in EDID wide-gamut inversion (`--input-gamut edid` / `auto`) for color-managed wide-gamut displays.
+- **HDR-to-SDR tone-mapping and HLG output**: `vkcap` supports **native HDR10 (`ST.2084 PQ` + `BT.2020` + SMPTE ST 2086 / MaxCLL metadata)** via `--hdr auto|pq` across any Wayland/X11 compositor exposing standard DRM `HDR_OUTPUT_METADATA` (handling both FP16 linear scRGB composited desktops and 10-bit PQ direct-scanout games), as well as SDR `BT.709` / `BT.2020` capture. HDR→SDR tone-mapping and HLG transfer output are not currently implemented.
 - **CPU software video encoding fallback**: Requires a GPU with Vulkan Video encode support (`AV1`, `HEVC`, or `H.264`).
 - **Legacy PulseAudio/ALSA-only audio capture**: Audio capture uses native PipeWire (`libpipewire-0.3`). Video-only recording (`--no-sound`) works without PipeWire running.
 

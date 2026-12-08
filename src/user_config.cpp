@@ -76,6 +76,14 @@ std::string_view gamut_to_str(InputGamut g) {
     }
     return "srgb";
 }
+std::string_view hdr_to_str(HdrMode h) {
+    switch (h) {
+        case HdrMode::Off:  return "off";
+        case HdrMode::Auto: return "auto";
+        case HdrMode::Pq:   return "pq";
+    }
+    return "off";
+}
 std::string_view acodec_to_str(AudioCodec a) {
     switch (a) {
         case AudioCodec::Opus: return "opus";
@@ -220,7 +228,20 @@ std::expected<std::optional<Config>, std::string> load_user_defaults(const std::
             else if (v == "bt2020") cfg.input_gamut = InputGamut::Bt2020;
             else cfg.input_gamut = InputGamut::Srgb;
         } else if (k == "dither") cfg.dither = parse_bool(v);
-        else if (k == "queue_size") parse_num(v, cfg.queue_size);
+        else if (k == "hdr") {
+            if (v == "auto") cfg.hdr = HdrMode::Auto;
+            else if (v == "pq" || v == "hdr10" || v == "on") cfg.hdr = HdrMode::Pq;
+            else cfg.hdr = HdrMode::Off;
+        } else if (k == "hdr_sdr_nits") parse_num(v, cfg.hdr_sdr_nits);
+        else if (k == "hdr_scrgb_nits") parse_num(v, cfg.hdr_scrgb_nits);
+        else if (k == "sharp_chroma") {
+            cfg.sharp_chroma = parse_bool(v);
+            cfg.sharp_chroma_explicit = true;
+        } else if (k == "sharpen") parse_num(v, cfg.sharpen);
+        else if (k == "scene_cut") {
+            cfg.scene_cut = parse_bool(v);
+            cfg.scene_cut_explicit = true;
+        } else if (k == "queue_size") parse_num(v, cfg.queue_size);
     }
 
     if (!output_dir.empty()) {
@@ -290,6 +311,12 @@ std::expected<void, std::string> save_user_defaults(const Config &cfg, const std
     out << "color_range=" << crange_to_str(cfg.color_range) << '\n';
     out << "color_space=" << cspace_to_str(cfg.color_space) << '\n';
     out << "input_gamut=" << gamut_to_str(cfg.input_gamut) << '\n';
+    out << "hdr=" << hdr_to_str(cfg.hdr) << '\n';
+    out << "hdr_sdr_nits=" << cfg.hdr_sdr_nits << '\n';
+    out << "hdr_scrgb_nits=" << cfg.hdr_scrgb_nits << '\n';
+    out << "sharp_chroma=" << (cfg.sharp_chroma ? 1 : 0) << '\n';
+    out << "sharpen=" << cfg.sharpen << '\n';
+    out << "scene_cut=" << (cfg.scene_cut ? 1 : 0) << '\n';
     out << "dither=" << (cfg.dither ? 1 : 0) << '\n';
     out << "queue_size=" << cfg.queue_size << '\n';
 
@@ -337,9 +364,20 @@ std::string format_config_summary(const Config &cfg) {
                       codec_to_str(cfg.codec), pixfmt_to_str(cfg.pixfmt), rc_str,
                       cfg.quality >= 0 ? cfg.quality : 1,
                       tune_to_str(cfg.tune), content_to_str(cfg.content));
-    ss << std::format("  Color   : gamut={} -> {} ({}) | dither={}\n",
-                      gamut_to_str(cfg.input_gamut), cspace_to_str(cfg.color_space),
-                      crange_to_str(cfg.color_range), cfg.dither ? "on" : "off");
+    if (cfg.hdr != HdrMode::Off) {
+        ss << std::format("  Color   : HDR10 ({}, ST.2084 PQ BT.2020 limited) | cursor={:.0f} nits | scRGB={:.0f} nits | sharp-chroma={}{} | scene-cut={}\n",
+                          hdr_to_str(cfg.hdr), cfg.hdr_sdr_nits, cfg.hdr_scrgb_nits,
+                          cfg.sharp_chroma ? "on" : "off",
+                          cfg.sharpen > 0.001f ? std::format(" | sharpen={:.2f}", cfg.sharpen) : "",
+                          cfg.scene_cut ? "on" : "off");
+    } else {
+        ss << std::format("  Color   : SDR | gamut={} -> {} ({}) | dither={} | sharp-chroma={}{} | scene-cut={}\n",
+                          gamut_to_str(cfg.input_gamut), cspace_to_str(cfg.color_space),
+                          crange_to_str(cfg.color_range), cfg.dither ? "on" : "off",
+                          cfg.sharp_chroma ? "on" : "off",
+                          cfg.sharpen > 0.001f ? std::format(" | sharpen={:.2f}", cfg.sharpen) : "",
+                          cfg.scene_cut ? "on" : "off");
+    }
     if (!cfg.audio || (!cfg.capture_system_audio && !cfg.capture_mic)) {
         ss << "  Audio   : off\n";
     } else {

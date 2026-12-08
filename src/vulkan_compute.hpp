@@ -61,7 +61,8 @@ public:
         const Config &cfg,
         bool convert_gamut = false,
         const std::array<float, 9> &gamut_matrix = {1, 0, 0, 0, 1, 0, 0, 0, 1},
-        std::string_view drm_card_path = {});
+        std::string_view drm_card_path = {},
+        bool hdr_pq = false);
 
     /// Initializes or re-initializes the FFmpeg AVHWFramesContext for the target video size.
     std::expected<void, std::string> configure_output(uint32_t width, uint32_t height);
@@ -76,12 +77,16 @@ public:
     };
     std::expected<SubmittedFrame, std::string> submit_frame(const KmsFrame &frame);
 
-    /// Waits for the compute fence of `slot_idx` to complete and releases the slot for reuse.
+    /// Waits for the compute fence of `slot_idx` to complete, optionally reads GPU scene-cut
+    /// statistics before releasing the slot, and releases the slot for reuse.
     /// Safe to call from the encode thread concurrently with submit_frame() on the capture thread.
-    void wait_slot(uint32_t slot_idx) noexcept;
+    void wait_slot(uint32_t slot_idx, SceneStats *scene_out = nullptr) noexcept;
 
     /// Synchronous convenience wrapper: calls submit_frame() + wait_slot().
-    std::expected<AVFrame *, std::string> process_frame(const KmsFrame &frame);
+    std::expected<AVFrame *, std::string> process_frame(const KmsFrame &frame, SceneStats *scene_out = nullptr);
+
+    bool scene_detect_enabled() const noexcept;
+    bool hdr_pq_enabled() const noexcept;
 
     AVBufferRef *hw_device_ref() const noexcept;
     AVBufferRef *hw_frames_ref() const noexcept;
@@ -100,7 +105,7 @@ public:
         VkImage img = VK_NULL_HANDLE;
         VkDeviceMemory mem = VK_NULL_HANDLE;
     };
-    std::expected<TestDmaBuf, std::string> create_test_dmabuf(uint32_t width, uint32_t height, uint32_t frame_idx, bool is_cursor = false, bool is_fp16 = false);
+    std::expected<TestDmaBuf, std::string> create_test_dmabuf(uint32_t width, uint32_t height, uint32_t frame_idx, bool is_cursor = false, bool is_fp16 = false, bool is_rgb10 = false, uint32_t scene_id = 0);
     void destroy_test_dmabuf(TestDmaBuf &buf);
 
 private:

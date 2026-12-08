@@ -1,14 +1,18 @@
 #version 460
 #extension GL_KHR_shader_subgroup_shuffle_relative : require
 
-// Ultra-fast, high-quality RGB -> NV12 / P010 compute shader with optional
-// zero-copy KMS hardware cursor plane compositing.
+// Ultra-fast, high-quality RGB -> NV12 / P010 compute shader with optional:
+//   - Zero-copy KMS hardware cursor plane compositing (SDR and HDR10 nit-mapped)
+//   - Opt-in wide-gamut color correction (EDID / P3 / BT.2020)
+//   - Native HDR10 (ST.2084 PQ) output from FP16 scRGB or pre-encoded PQ scanout
+//   - SharpYUV-style iterative linear-light 4:2:0 chroma refinement (crisp colored text/HUD)
+//   - FidelityFX CAS sharpening on downscales (LDS-tiled, single dispatch)
+//   - Zero-stall GPU scene-cut detection (16x9 spatial luma grid + 64-bin histogram)
+//
 // Compiled at build time into:
 //   -DP010=0 (NV12 8-bit + dual-R2 triangular dithering, full-rate FP32)
 //   -DP010=1 (P010 10-bit full FP32 precision)
-// Specialized at pipeline creation via SPIR-V specialization constants so dead
-// branches (scaling, cursor, dither, gamut, linear input, BT.2020 TRC) are
-// completely eliminated from GPU ISA.
+// Specialized via SPIR-V specialization constants so unused features compile out completely.
 
 #ifndef P010
 #define P010 0
@@ -27,25 +31,55 @@ shared vec3 sBorder[32];
 // Only used on GPUs with gl_SubgroupSize < 16 (dead-code eliminated on Wave16/32/64)
 shared vec3 sSubR0[16];
 shared vec3 sSubR1[16];
+// Only used when !kExact1To1 && kEnableSharpen (13,872 B < 16 KB Vulkan minimum; dead-eliminated when off)
+shared vec3 sCasTile[34 * 34];
+// Fast 1024-entry DRM CRTC 1D LUT cache in LDS (8 KB < 16 KB Vulkan minimum; never active alongside sCasTile;
+// dead-code eliminated completely when kCrtcLutMode < 2u):
+//   - kCrtcLutMode == 2u / 4u (mono R==G==B): entries [0..1023] hold float bits (4 KB active)
+//   - kCrtcLutMode == 3u (per-channel RGB):   entries [0..2047] hold packed R16G16 + B16 pairs (8 KB active)
+shared uint sCrtcLut[2048];
 
-layout(constant_id = 0)  const bool kExact1To1 = true;
-layout(constant_id = 1)  const bool kHasCursor = false;
-layout(constant_id = 2)  const bool kEnableDither = true;
-layout(constant_id = 3)  const bool kConvertGamut = false;
+layout(constant_id = 0)  const bool  kExact1To1       = true;
+layout(constant_id = 1)  const bool  kHasCursor       = false;
+layout(constant_id = 2)  const bool  kEnableDither    = true;
+layout(constant_id = 3)  const bool  kConvertGamut    = false;
 // Row-major 3x3 linear RGB->RGB gamut matrix (constant-folded into ISA when kConvertGamut=true)
-layout(constant_id = 4)  const float kGm00 = 1.0;
-layout(constant_id = 5)  const float kGm01 = 0.0;
-layout(constant_id = 6)  const float kGm02 = 0.0;
-layout(constant_id = 7)  const float kGm10 = 0.0;
-layout(constant_id = 8)  const float kGm11 = 1.0;
-layout(constant_id = 9)  const float kGm12 = 0.0;
-layout(constant_id = 10) const float kGm20 = 0.0;
-layout(constant_id = 11) const float kGm21 = 0.0;
-layout(constant_id = 12) const float kGm22 = 1.0;
+layout(constant_id = 4)  const float kGm00            = 1.0;
+layout(constant_id = 5)  const float kGm01            = 0.0;
+layout(constant_id = 6)  const float kGm02            = 0.0;
+layout(constant_id = 7)  const float kGm10            = 0.0;
+layout(constant_id = 8)  const float kGm11            = 1.0;
+layout(constant_id = 9)  const float kGm12            = 0.0;
+layout(constant_id = 10) const float kGm20            = 0.0;
+layout(constant_id = 11) const float kGm21            = 0.0;
+layout(constant_id = 12) const float kGm22            = 1.0;
 // True when uSrc already delivers linear light (hardware _SRGB view or FP16 linear scRGB)
-layout(constant_id = 13) const bool kSrcLinear = false;
-// True when target color_trc is BT.2020-10 (applies Rec.2020 OETF instead of sRGB OETF)
-layout(constant_id = 14) const bool kDstBt2020Trc = false;
+layout(constant_id = 13) const bool  kSrcLinear       = false;
+// True when target color_trc is BT.2020-10 SDR OETF
+layout(constant_id = 14) const bool  kDstBt2020Trc    = false;
+// SharpYUV iterative linear-light 4:2:0 chroma refinement
+layout(constant_id = 15) const bool  kSharpChroma     = false;
+// FidelityFX CAS sharpening (only active when !kExact1To1)
+layout(constant_id = 16) const bool  kEnableSharpen   = false;
+// GPU scene-cut summary buffer emission (16x9 spatial luma grid + 64-bin histogram)
+layout(constant_id = 17) const bool  kSceneDetect     = false;
+// Native HDR10 (ST.2084 PQ) output transfer function
+layout(constant_id = 18) const bool  kDstPq           = false;
+// True when uSrc is already pre-encoded ST.2084 PQ BT.2020 (e.g. gamescope / direct-scanout HDR)
+layout(constant_id = 19) const bool  kSrcPq           = false;
+// Reference SDR white level in nits for HW cursor compositing onto HDR10 (default 203 nits)
+layout(constant_id = 20) const float kHdrSdrNits      = 203.0;
+// Linear FP16 scRGB 1.0 reference luminance in nits (default 80 nits)
+layout(constant_id = 21) const float kHdrScrgbNits    = 80.0;
+// FidelityFX CAS sharpening strength (0.0..1.0)
+layout(constant_id = 22) const float kSharpenStrength = 0.0;
+// DRM CRTC hardware color pipeline mode (DEGAMMA_LUT -> CTM -> GAMMA_LUT):
+//   0 = off
+//   1 = full texture pipeline (DEGAMMA_LUT -> 3x3 CTM -> GAMMA_LUT; exact fallback)
+//   2 = fast LDS 1024-entry mono 1D LUT (direct index; bit-exact for 10-bit 1:1, 0 TMU ops)
+//   3 = fast LDS 1024-entry RGB 1D LUT (direct index; bit-exact for 10-bit 1:1 Night Light / ICC, 0 TMU ops)
+//   4 = fast LDS 1024-entry mono 1D LUT (linear interp; for 8-bit / downscaled without CAS, 0 TMU ops)
+layout(constant_id = 23) const uint  kCrtcLutMode     = 0u;
 
 layout(set = 0, binding = 0) uniform sampler2D uSrc;
 layout(set = 0, binding = 1) uniform sampler2D uCursor;
@@ -56,6 +90,22 @@ layout(set = 0, binding = 3, rg16) uniform writeonly image2D uDstUV;
 layout(set = 0, binding = 2, r8) uniform writeonly image2D uDstY;
 layout(set = 0, binding = 3, rg8) uniform writeonly image2D uDstUV;
 #endif
+layout(set = 0, binding = 4, std430) buffer SceneStatsBuf {
+    uint grid[144];   // 16x9 coarse spatial luma sums
+    uint histY[64];   // 64-bin luma histogram
+    uint histCb[16];  // 16-bin Cb chroma histogram
+    uint histCr[16];  // 16-bin Cr chroma histogram
+    uint pad[16];     // 256 uint32 = 1024 bytes total
+} uScene;
+layout(set = 0, binding = 5) uniform sampler2D uCrtcDegamma;
+layout(set = 0, binding = 6) uniform sampler2D uCrtcGamma;
+layout(set = 0, binding = 7, std140) uniform CrtcColorUbo {
+    vec4 ctm0;          // xyz = CTM row 0, w = hasDegamma (>0.5)
+    vec4 ctm1;          // xyz = CTM row 1, w = hasCtm     (>0.5)
+    vec4 ctm2;          // xyz = CTM row 2, w = hasGamma   (>0.5)
+    vec4 lutScaleBias;  // xy = degamma (N-1)/N, 0.5/N; zw = gamma (N-1)/N, 0.5/N
+    uvec4 lutData[512]; // Pre-composed 1024-entry 1D LUT (mono: 256 uvec4 float bits; RGB: 512 uvec4 R16G16/B16)
+} uCrtc;
 
 layout(push_constant) uniform PushConstants {
     vec4 yCoeffs;       // xyz = scaled luma weights, w = luma offset
@@ -70,7 +120,7 @@ layout(push_constant) uniform PushConstants {
     uvec2 dstExtent;    // Output video width, height (guaranteed even)
 } pc;
 
-// Factored 1D Catmull-Rom weights and bilinear tap coordinates (computed twice per axis per 2x2 block)
+// Factored 1D Catmull-Rom weights and bilinear tap coordinates
 struct Cr1D {
     float w0, w12, w3;
     float tc0, tc12, tc3;
@@ -107,18 +157,26 @@ vec3 sampleCatmullRom2D(Cr1D x, Cr1D y) {
            + textureLod(uSrc, vec2(x.tc12, y.tc3),  0.0).rgb * (x.w12 * y.w3);
 
     float wSum = x.w12 * (y.w0 + y.w12 + y.w3) + (x.w0 + x.w3) * y.w12;
-    return clamp(c / max(wSum, 1e-5), 0.0, 1.0);
+    vec3 res = c / max(wSum, 1e-5);
+    // Preserve >1.0 HDR headroom for linear FP16 scRGB; clamp SDR/PQ to [0, 1]
+    if (kDstPq && kSrcLinear) {
+        return max(res, vec3(0.0));
+    }
+    return clamp(res, 0.0, 1.0);
 }
 
 // Anti-aliased 4-tap bilinear supersampled area downscaler for ratios > 1.55x
-// (exact 2x2 box average at 2x, 4x4 at 4x, full footprint coverage across 1.55x..4x with 0 ringing)
 vec3 sampleDownscaleArea(vec2 srcPx) {
     vec2 d = 0.25 * pc.srcStepPx;
     vec3 c = textureLod(uSrc, (srcPx + vec2(-d.x, -d.y)) * pc.invSrcSize, 0.0).rgb
            + textureLod(uSrc, (srcPx + vec2( d.x, -d.y)) * pc.invSrcSize, 0.0).rgb
            + textureLod(uSrc, (srcPx + vec2(-d.x,  d.y)) * pc.invSrcSize, 0.0).rgb
            + textureLod(uSrc, (srcPx + vec2( d.x,  d.y)) * pc.invSrcSize, 0.0).rgb;
-    return clamp(c * 0.25, 0.0, 1.0);
+    vec3 res = c * 0.25;
+    if (kDstPq && kSrcLinear) {
+        return max(res, vec3(0.0));
+    }
+    return clamp(res, 0.0, 1.0);
 }
 
 // Piecewise sRGB EOTF (0-SFU degree-5 Chebyshev polynomial: 0.087 8-bit LSB / 0.35 10-bit LSB).
@@ -131,7 +189,35 @@ vec3 srgbToLinearF32(vec3 c) {
     return mix(lo, hi, greaterThan(c, vec3(0.04045)));
 }
 
+// ITU-R BT.2100 ST.2084 PQ OETF (input linear light normalized to 10000 nits in [0, 1])
+vec3 linearToPqF32(vec3 lin) {
+    vec3 lp = pow(clamp(lin, 0.0, 1.0), vec3(0.1593017578125));
+    return pow(fma(vec3(18.8515625), lp, vec3(0.8359375)) /
+               fma(vec3(18.6875), lp, vec3(1.0)),
+               vec3(78.84375));
+}
+
+// ITU-R BT.2100 ST.2084 PQ EOTF (returns linear light normalized to 10000 nits in [0, 1])
+vec3 pqToLinearF32(vec3 pq) {
+    vec3 np = pow(clamp(pq, 0.0, 1.0), vec3(1.0 / 78.84375));
+    return pow(max(np - vec3(0.8359375), vec3(0.0)) /
+               max(fma(vec3(-18.6875), np, vec3(18.8515625)), vec3(1e-6)),
+               vec3(1.0 / 0.1593017578125));
+}
+
+// Exact ITU-R BT.709 -> BT.2020 linear RGB gamut matrix (used for SDR cursor on HDR10)
+vec3 bt709ToBt2020Lin(vec3 c) {
+    return vec3(
+        0.6274039 * c.r + 0.3292830 * c.g + 0.0433131 * c.b,
+        0.0690973 * c.r + 0.9195404 * c.g + 0.0113623 * c.b,
+        0.0163914 * c.r + 0.0880133 * c.g + 0.8955953 * c.b
+    );
+}
+
 vec3 linearToTargetOetfF32(vec3 c) {
+    if (kDstPq) {
+        return linearToPqF32(c);
+    }
     vec3 cp = clamp(c, 0.0, 1.0);
     if (kDstBt2020Trc) {
         // ITU-R BT.2020 10-bit OETF (matches AVCOL_TRC_BT2020_10)
@@ -144,6 +230,39 @@ vec3 linearToTargetOetfF32(vec3 c) {
     return mix(lo, hi, greaterThan(cp, vec3(0.0031308)));
 }
 
+// 4-lane scalar-luminance OETF (zero wasted vector lanes inside sharpYuvRefine)
+vec4 linearToTargetOetf4F32(vec4 c) {
+    if (kDstPq) {
+        vec4 lp = pow(clamp(c, 0.0, 1.0), vec4(0.1593017578125));
+        return pow(fma(vec4(18.8515625), lp, vec4(0.8359375)) /
+                   fma(vec4(18.6875), lp, vec4(1.0)),
+                   vec4(78.84375));
+    }
+    vec4 cp = clamp(c, 0.0, 1.0);
+    if (kDstBt2020Trc) {
+        vec4 lo = cp * 4.5;
+        vec4 hi = fma(vec4(1.09929682680944), pow(cp, vec4(0.45)), vec4(-0.09929682680944));
+        return mix(lo, hi, greaterThanEqual(cp, vec4(0.018053968510807)));
+    }
+    vec4 lo = cp * 12.92;
+    vec4 hi = fma(vec4(1.055), pow(cp, vec4(1.0 / 2.4)), vec4(-0.055));
+    return mix(lo, hi, greaterThan(cp, vec4(0.0031308)));
+}
+
+// Exact inverse of linearToTargetOetfF32 (ST.2084 PQ, ITU-R BT.2020-10, or 0-SFU sRGB)
+vec3 targetOetfToLinearF32(vec3 c) {
+    if (kDstPq) {
+        return pqToLinearF32(c);
+    }
+    if (kDstBt2020Trc) {
+        vec3 cp = clamp(c, 0.0, 1.0);
+        vec3 lo = cp * (1.0 / 4.5);
+        vec3 hi = pow((cp + vec3(0.09929682680944)) * (1.0 / 1.09929682680944), vec3(1.0 / 0.45));
+        return mix(lo, hi, greaterThanEqual(cp, vec3(0.081242858298635)));
+    }
+    return srgbToLinearF32(c);
+}
+
 vec3 blendCursor(vec3 baseRgb, vec2 srcPx) {
     vec2 rel = srcPx - pc.cursorRect.xy;
     if (rel.x < 0.0 || rel.y < 0.0 || rel.x >= pc.cursorRect.z || rel.y >= pc.cursorRect.w) {
@@ -151,7 +270,25 @@ vec3 blendCursor(vec3 baseRgb, vec2 srcPx) {
     }
     vec2 cuv = (rel + 0.5) * pc.invCursorSize;
     vec4 cur = textureLod(uCursor, cuv, 0.0);
+    // DRM hardware cursor planes are composited BEFORE CRTC DEGAMMA_LUT/CTM/GAMMA_LUT
+    if (kCrtcLutMode != 0u) {
+        return clamp(cur.rgb + baseRgb * (1.0 - cur.a), 0.0, 1.0);
+    }
     // DRM hardware cursor planes use premultiplied sRGB ARGB8888 alpha
+    if (kDstPq) {
+        vec3 curLin709 = (cur.a > 1e-4)
+            ? (srgbToLinearF32(clamp(cur.rgb / cur.a, 0.0, 1.0)) * cur.a)
+            : vec3(0.0);
+        if (kSrcLinear) {
+            // Linear FP16 scRGB base (1.0 = kHdrScrgbNits): blend cursor at kHdrSdrNits
+            vec3 curScrgb = curLin709 * (kHdrSdrNits / max(kHdrScrgbNits, 1.0));
+            return max(curScrgb + baseRgb * (1.0 - cur.a), vec3(0.0));
+        }
+        // Pre-encoded PQ BT.2020 base: blend cursor in linear 10000-nit light, re-encode PQ
+        vec3 curLinPq = bt709ToBt2020Lin(curLin709) * (kHdrSdrNits * 0.0001);
+        vec3 baseLinPq = pqToLinearF32(baseRgb);
+        return linearToPqF32(curLinPq + baseLinPq * (1.0 - cur.a));
+    }
     if (kSrcLinear) {
         // Convert premultiplied sRGB cursor into linear light before compositing
         vec3 curLin = (cur.a > 1e-4)
@@ -162,9 +299,82 @@ vec3 blendCursor(vec3 baseRgb, vec2 srcPx) {
     return clamp(cur.rgb + baseRgb * (1.0 - cur.a), 0.0, 1.0);
 }
 
-// Applies optional 3x3 linear gamut matrix and target OETF (when in linear space or gamut-converting).
-// Dead-code eliminated completely when !kConvertGamut && !kSrcLinear.
+// Applies optional 3x3 linear gamut matrix and target OETF (when in linear space, HDR, or gamut-converting).
+// Dead-code eliminated completely when !kConvertGamut && !kSrcLinear && !kDstPq (and when kSrcPq && kDstPq && !kConvertGamut).
 vec3 finishColor(vec3 rgb) {
+    if (kCrtcLutMode == 2u) {
+        // Fast LDS 1024-entry mono 1D LUT (direct index: bit-exact for 10-bit UNORM 1:1, zero TMU ops)
+        uvec3 idx = uvec3(clamp(rgb, 0.0, 1.0) * 1023.0 + 0.5);
+        return vec3(
+            uintBitsToFloat(sCrtcLut[idx.r]),
+            uintBitsToFloat(sCrtcLut[idx.g]),
+            uintBitsToFloat(sCrtcLut[idx.b])
+        );
+    }
+    if (kCrtcLutMode == 3u) {
+        // Fast LDS 1024-entry per-channel RGB 1D LUT (direct index: Night Light / ICC, zero TMU ops)
+        uvec3 idx = uvec3(clamp(rgb, 0.0, 1.0) * 1023.0 + 0.5);
+        return vec3(
+            float(sCrtcLut[idx.r * 2u] & 0xFFFFu),
+            float(sCrtcLut[idx.g * 2u] >> 16u),
+            float(sCrtcLut[idx.b * 2u + 1u] & 0xFFFFu)
+        ) * (1.0 / 65535.0);
+    }
+    if (kCrtcLutMode == 4u) {
+        // Fast LDS 1024-entry mono 1D LUT with linear interpolation (8-bit or downscaled, zero TMU ops)
+        vec3 f = clamp(rgb, 0.0, 1.0) * 1023.0;
+        uvec3 i0 = min(uvec3(f), uvec3(1022u));
+        vec3 t = f - vec3(i0);
+        return vec3(
+            mix(uintBitsToFloat(sCrtcLut[i0.r]), uintBitsToFloat(sCrtcLut[i0.r + 1u]), t.r),
+            mix(uintBitsToFloat(sCrtcLut[i0.g]), uintBitsToFloat(sCrtcLut[i0.g + 1u]), t.g),
+            mix(uintBitsToFloat(sCrtcLut[i0.b]), uintBitsToFloat(sCrtcLut[i0.b + 1u]), t.b)
+        );
+    }
+    if (kCrtcLutMode == 1u) {
+        // Exact Linux DRM/KMS CRTC color pipeline fallback: DEGAMMA_LUT -> CTM -> GAMMA_LUT
+        vec3 c = clamp(rgb, 0.0, 1.0);
+        if (uCrtc.ctm0.w > 0.5) {
+            vec3 u = fma(c, vec3(uCrtc.lutScaleBias.x), vec3(uCrtc.lutScaleBias.y));
+            c = vec3(
+                textureLod(uCrtcDegamma, vec2(u.r, 0.5), 0.0).r,
+                textureLod(uCrtcDegamma, vec2(u.g, 0.5), 0.0).g,
+                textureLod(uCrtcDegamma, vec2(u.b, 0.5), 0.0).b
+            );
+        }
+        if (uCrtc.ctm1.w > 0.5) {
+            c = max(vec3(
+                dot(uCrtc.ctm0.xyz, c),
+                dot(uCrtc.ctm1.xyz, c),
+                dot(uCrtc.ctm2.xyz, c)
+            ), vec3(0.0));
+        }
+        if (uCrtc.ctm2.w > 0.5) {
+            vec3 u = fma(clamp(c, 0.0, 1.0), vec3(uCrtc.lutScaleBias.z), vec3(uCrtc.lutScaleBias.w));
+            c = vec3(
+                textureLod(uCrtcGamma, vec2(u.r, 0.5), 0.0).r,
+                textureLod(uCrtcGamma, vec2(u.g, 0.5), 0.0).g,
+                textureLod(uCrtcGamma, vec2(u.b, 0.5), 0.0).b
+            );
+        }
+        return clamp(c, 0.0, 1.0);
+    }
+    if (kDstPq) {
+        if (kSrcPq && !kConvertGamut) {
+            return clamp(rgb, 0.0, 1.0);
+        }
+        vec3 lin = kSrcPq ? pqToLinearF32(rgb)
+                 : (kSrcLinear ? max(rgb, vec3(0.0)) * (kHdrScrgbNits * 0.0001)
+                               : srgbToLinearF32(clamp(rgb, 0.0, 1.0)) * (kHdrSdrNits * 0.0001));
+        if (kConvertGamut) {
+            lin = vec3(
+                kGm00 * lin.r + kGm01 * lin.g + kGm02 * lin.b,
+                kGm10 * lin.r + kGm11 * lin.g + kGm12 * lin.b,
+                kGm20 * lin.r + kGm21 * lin.g + kGm22 * lin.b
+            );
+        }
+        return linearToPqF32(lin);
+    }
     if (!kConvertGamut && !kSrcLinear) {
         return rgb;
     }
@@ -177,6 +387,87 @@ vec3 finishColor(vec3 rgb) {
         );
     }
     return linearToTargetOetfF32(lin);
+}
+
+// FidelityFX CAS 5-tap cross filter (perceptual space, zero ringing halos)
+vec3 casFilter(vec3 c, vec3 n, vec3 s, vec3 w, vec3 e) {
+    vec3 mn = min(min(min(n, s), min(w, e)), c);
+    vec3 mx = max(max(max(n, s), max(w, e)), c);
+    vec3 amp = sqrt(clamp(min(mn, vec3(1.0) - mx) / max(mx, vec3(1e-5)), 0.0, 1.0));
+    vec3 wt = amp * (-0.2 * kSharpenStrength);
+    return clamp((c + wt * (n + s + w + e)) / (vec3(1.0) + 4.0 * wt), 0.0, 1.0);
+}
+
+// SharpYUV-style iterative linear-light 4:2:0 chroma + luma refinement (eliminates
+// colored-text bleeding and dark chroma halos on 4:2:0 hardware encoders).
+// Early-outs on smooth 2x2 blocks so >95% of frames pay virtually zero ALU.
+void sharpYuvRefine(vec3 rgb00, vec3 rgb10, vec3 rgb01, vec3 rgb11,
+                    vec3 rgbL0, vec3 rgbL1,
+                    inout vec4 ysNorm, inout float cbNorm, inout float crNorm) {
+    vec3 mn = min(min(rgb00, rgb10), min(rgb01, rgb11));
+    vec3 mx = max(max(rgb00, rgb10), max(rgb01, rgb11));
+    vec3 span = mx - mn;
+    if (max(max(span.r, span.g), span.b) <= 0.05) {
+        return;
+    }
+
+    const bool is2020 = (kDstBt2020Trc || kDstPq);
+    const float kr = is2020 ? 0.2627 : 0.2126;
+    const float kb = is2020 ? 0.0593 : 0.0722;
+    const float kg = 1.0 - kr - kb;
+    const vec3 yW  = vec3(kr, kg, kb);
+    const vec3 cbW = vec3(-kr, -kg, 1.0 - kb) / (2.0 * (1.0 - kb));
+    const vec3 crW = vec3(1.0 - kr, -kg, -kb) / (2.0 * (1.0 - kr));
+    const float crToR = 2.0 * (1.0 - kr);
+    const float cbToB = 2.0 * (1.0 - kb);
+    const float crToG = 2.0 * kr * (1.0 - kr) / kg;
+    const float cbToG = 2.0 * kb * (1.0 - kb) / kg;
+
+    // Convert target 2x2 + left chroma neighborhood into linear light (exact target EOTF)
+    vec3 l00 = targetOetfToLinearF32(rgb00);
+    vec3 l10 = targetOetfToLinearF32(rgb10);
+    vec3 l01 = targetOetfToLinearF32(rgb01);
+    vec3 l11 = targetOetfToLinearF32(rgb11);
+    vec3 lL0 = targetOetfToLinearF32(rgbL0);
+    vec3 lL1 = targetOetfToLinearF32(rgbL1);
+
+    // AVCHROMA_LOC_LEFT linear-light target color & per-pixel target linear luminance
+    vec3 lAvg = 0.125 * (lL0 + lL1 + l10 + l11) + 0.25 * (l00 + l01);
+    vec4 yLinTgt = vec4(dot(yW, l00), dot(yW, l10), dot(yW, l01), dot(yW, l11));
+    vec4 yGamTgt = linearToTargetOetf4F32(yLinTgt);
+
+    // 3-pass single-eval Gauss-Seidel solver (half the EOTF ALU of double-eval with higher accuracy)
+    vec3 wLin = lAvg;
+    vec4 ys = ysNorm;
+    float cb = cbNorm;
+    float cr = crNorm;
+
+    for (int iter = 0; iter < 3; ++iter) {
+        vec3 wGam = linearToTargetOetfF32(wLin);
+        cb = clamp(dot(cbW, wGam), -0.5, 0.5);
+        cr = clamp(dot(crW, wGam), -0.5, 0.5);
+
+        vec3 r00 = clamp(vec3(ys.x + crToR * cr, ys.x - cbToG * cb - crToG * cr, ys.x + cbToB * cb), 0.0, 1.0);
+        vec3 r10 = clamp(vec3(ys.y + crToR * cr, ys.y - cbToG * cb - crToG * cr, ys.y + cbToB * cb), 0.0, 1.0);
+        vec3 r01 = clamp(vec3(ys.z + crToR * cr, ys.z - cbToG * cb - crToG * cr, ys.z + cbToB * cb), 0.0, 1.0);
+        vec3 r11 = clamp(vec3(ys.w + crToR * cr, ys.w - cbToG * cb - crToG * cr, ys.w + cbToB * cb), 0.0, 1.0);
+
+        vec3 rl00 = targetOetfToLinearF32(r00);
+        vec3 rl10 = targetOetfToLinearF32(r10);
+        vec3 rl01 = targetOetfToLinearF32(r01);
+        vec3 rl11 = targetOetfToLinearF32(r11);
+
+        vec4 yLinRec = vec4(dot(yW, rl00), dot(yW, rl10), dot(yW, rl01), dot(yW, rl11));
+        ys = clamp(ys + (yGamTgt - linearToTargetOetf4F32(yLinRec)) * 0.90, 0.0, 1.0);
+
+        vec3 recAvg = 0.125 * (lL0 + lL1 + rl10 + rl11) + 0.25 * (rl00 + rl01);
+        wLin = clamp(wLin + (lAvg - recAvg) * 0.72, 0.0, 1.0);
+    }
+
+    vec3 wGamFinal = linearToTargetOetfF32(wLin);
+    ysNorm = ys;
+    cbNorm = clamp(dot(cbW, wGamFinal), -0.5, 0.5);
+    crNorm = clamp(dot(crW, wGamFinal), -0.5, 0.5);
 }
 
 #if !P010
@@ -201,7 +492,56 @@ void applyR2Dither(vec2 uvF, inout vec4 ys, inout float cb, inout float cr) {
 }
 #endif
 
+vec3 sampleScaledAt(vec2 px, bool wideDownscale) {
+    vec3 b;
+    if (wideDownscale) {
+        b = sampleDownscaleArea(px);
+    } else {
+        Cr1D cx = catmullRom1D(px.x, pc.invSrcSize.x);
+        Cr1D cy = catmullRom1D(px.y, pc.invSrcSize.y);
+        b = sampleCatmullRom2D(cx, cy);
+    }
+    if (kHasCursor) {
+        vec2 p = px - 0.5;
+        if (p.x >= pc.cursorRect.x && p.x < pc.cursorRect.x + pc.cursorRect.z &&
+            p.y >= pc.cursorRect.y && p.y < pc.cursorRect.y + pc.cursorRect.w) {
+            b = blendCursor(b, p);
+        }
+    }
+    if (kConvertGamut || kSrcLinear || kDstPq || (kCrtcLutMode != 0u)) {
+        b = finishColor(b);
+    }
+    return b;
+}
+
+bool needsFinishColor() {
+    return kConvertGamut || kSrcLinear || (kCrtcLutMode != 0u) || (kDstPq && !kSrcPq);
+}
+
 void main() {
+    // Cooperatively load pre-composed 1024-entry CRTC 1D LUT into LDS (1-2 uvec4/thread, 0 TMU ops)
+    if (kCrtcLutMode == 2u || kCrtcLutMode == 4u) {
+        uint li = gl_LocalInvocationIndex;
+        uvec4 lv = uCrtc.lutData[li];
+        sCrtcLut[li * 4u + 0u] = lv.x;
+        sCrtcLut[li * 4u + 1u] = lv.y;
+        sCrtcLut[li * 4u + 2u] = lv.z;
+        sCrtcLut[li * 4u + 3u] = lv.w;
+        barrier();
+    } else if (kCrtcLutMode == 3u) {
+        uint li = gl_LocalInvocationIndex;
+        uvec4 v0 = uCrtc.lutData[li * 2u];
+        uvec4 v1 = uCrtc.lutData[li * 2u + 1u];
+        sCrtcLut[li * 8u + 0u] = v0.x;
+        sCrtcLut[li * 8u + 1u] = v0.y;
+        sCrtcLut[li * 8u + 2u] = v0.z;
+        sCrtcLut[li * 8u + 3u] = v0.w;
+        sCrtcLut[li * 8u + 4u] = v1.x;
+        sCrtcLut[li * 8u + 5u] = v1.y;
+        sCrtcLut[li * 8u + 6u] = v1.z;
+        sCrtcLut[li * 8u + 7u] = v1.w;
+        barrier();
+    }
     uvec2 uvCoord = gl_GlobalInvocationID.xy;
     uvec2 base = uvCoord * 2u;
     const bool inBounds = (base.x < pc.dstExtent.x) && (base.y < pc.dstExtent.y);
@@ -212,7 +552,8 @@ void main() {
     ivec2 c11 = ivec2(c00.x + 1, c00.y + 1);
 
     vec3 rgb00, rgb10, rgb01, rgb11;
-    vec3 chromaRgb;
+    vec3 rgbL0, rgbL1;
+    bool needsFinish = needsFinishColor();
 
     if (kExact1To1) {
         ivec2 off = ivec2(pc.srcOffset);
@@ -226,7 +567,7 @@ void main() {
         vec3 borderRaw = vec3(0.0);
         int borderLx = 0;
         int borderLy = 0;
-        if ((kConvertGamut || kSrcLinear) && lid < 32u) {
+        if (needsFinish && lid < 32u) {
             uint tileX = gl_WorkGroupID.x * 32u;
             uint tileY = gl_WorkGroupID.y * 32u;
             borderLx = max(off.x + int(min(tileX, pc.dstExtent.x - 2u)) - 1, off.x);
@@ -245,22 +586,17 @@ void main() {
             }
         }
 
-        if (kConvertGamut || kSrcLinear) {
+        if (needsFinish) {
             rgb00 = finishColor(rgb00);
             rgb10 = finishColor(rgb10);
             rgb01 = finishColor(rgb01);
             rgb11 = finishColor(rgb11);
         }
 
-        // Uniform subgroup shuffle: lane x (1..15) gets left neighbor's (x-1) right pixels
-        // directly from VGPRs (zero extra texture fetches, already cursor-blended & color-converted!).
         vec3 shufL0 = subgroupShuffleUp(rgb10, 1u);
         vec3 shufL1 = subgroupShuffleUp(rgb11, 1u);
 
-        vec3 rgbL0, rgbL1;
-        if (kConvertGamut || kSrcLinear) {
-            // Cooperatively finish all 32 left-edge border pixels in Wave 0 (1 pixel per lane);
-            // all other waves skip this block completely (0 extra finishColor calls!).
+        if (needsFinish) {
             if (lid < 32u) {
                 vec3 b = borderRaw;
                 if (kHasCursor) {
@@ -309,16 +645,8 @@ void main() {
                 rgbL1 = shufL1;
             }
         }
-
-        if (!inBounds) {
-            return;
-        }
-
-        // MPEG-2 / AVCHROMA_LOC_LEFT 3x2 anti-aliased chroma filter:
-        // horizontal [1, 2, 1]/4 centered on left column, vertical [1, 1]/2
-        chromaRgb = 0.125 * (rgbL0 + rgbL1 + rgb10 + rgb11) + 0.25 * (rgb00 + rgb01);
     } else {
-        // Uniform control flow before subgroupShuffleUp (out-of-bounds c00 is clamped safely)
+        // Uniform control flow before subgroup/workgroup sync (out-of-bounds c00 is clamped safely)
         vec2 px00 = pc.srcBasePx + vec2(c00) * pc.srcStepPx;
         vec2 px11 = px00 + pc.srcStepPx;
         const bool wideDownscale = (pc.srcStepPx.x > 1.55) || (pc.srcStepPx.y > 1.55);
@@ -350,81 +678,182 @@ void main() {
                 rgb11 = blendCursor(rgb11, p11);
             }
         }
-        if (kConvertGamut || kSrcLinear) {
+        if (needsFinish) {
             rgb00 = finishColor(rgb00);
             rgb10 = finishColor(rgb10);
             rgb01 = finishColor(rgb01);
             rgb11 = finishColor(rgb11);
         }
 
-        // Same AVCHROMA_LOC_LEFT 3x2 filter via subgroupShuffleUp + Wave-0 LDS border in scaled mode
-        vec3 shufL0 = subgroupShuffleUp(rgb10, 1u);
-        vec3 shufL1 = subgroupShuffleUp(rgb11, 1u);
-
         const uint lid = gl_LocalInvocationIndex;
-        if (lid < 32u) {
-            uint tileX = gl_WorkGroupID.x * 32u;
-            uint tileY = gl_WorkGroupID.y * 32u;
-            float bx = pc.srcBasePx.x + float(min(tileX, pc.dstExtent.x - 2u)) * pc.srcStepPx.x;
-            float pxL = max(bx - pc.srcStepPx.x, pc.srcBasePx.x);
-            float pyL = pc.srcBasePx.y + float(min(tileY + lid, pc.dstExtent.y - 1u)) * pc.srcStepPx.y;
-            vec3 b;
-            if (wideDownscale) {
-                b = sampleDownscaleArea(vec2(pxL, pyL));
-            } else {
-                Cr1D cxL = catmullRom1D(pxL, pc.invSrcSize.x);
-                Cr1D cyL = catmullRom1D(pyL, pc.invSrcSize.y);
-                b = sampleCatmullRom2D(cxL, cyL);
+        if (kEnableSharpen) {
+            // Populate 34x34 LDS tile (32x32 core + 1-pixel N/S/E/W halo) for single-dispatch CAS
+            uint tx = gl_LocalInvocationID.x * 2u + 1u;
+            uint ty = gl_LocalInvocationID.y * 2u + 1u;
+            sCasTile[ty * 34u + tx]             = rgb00;
+            sCasTile[ty * 34u + tx + 1u]        = rgb10;
+            sCasTile[(ty + 1u) * 34u + tx]      = rgb01;
+            sCasTile[(ty + 1u) * 34u + tx + 1u] = rgb11;
+
+            // Lanes 0..127 cooperatively populate the 4 edges (32 px each)
+            if (lid < 128u) {
+                int tileX = int(gl_WorkGroupID.x * 32u);
+                int tileY = int(gl_WorkGroupID.y * 32u);
+                int maxX = int(pc.dstExtent.x) - 1;
+                int maxY = int(pc.dstExtent.y) - 1;
+                int hx, hy;
+                uint dstSlot;
+                uint edge = lid >> 5u;
+                uint offE = lid & 31u;
+                if (edge == 0u) {
+                    hx = clamp(tileX - 1, 0, maxX);
+                    hy = clamp(tileY + int(offE), 0, maxY);
+                    dstSlot = (offE + 1u) * 34u + 0u;
+                } else if (edge == 1u) {
+                    hx = clamp(tileX + 32, 0, maxX);
+                    hy = clamp(tileY + int(offE), 0, maxY);
+                    dstSlot = (offE + 1u) * 34u + 33u;
+                } else if (edge == 2u) {
+                    hx = clamp(tileX + int(offE), 0, maxX);
+                    hy = clamp(tileY - 1, 0, maxY);
+                    dstSlot = 0u * 34u + (offE + 1u);
+                } else {
+                    hx = clamp(tileX + int(offE), 0, maxX);
+                    hy = clamp(tileY + 32, 0, maxY);
+                    dstSlot = 33u * 34u + (offE + 1u);
+                }
+                vec2 hpx = pc.srcBasePx + vec2(float(hx), float(hy)) * pc.srcStepPx;
+                sCasTile[dstSlot] = sampleScaledAt(hpx, wideDownscale);
             }
-            if (kHasCursor) {
-                vec2 pL = vec2(pxL - 0.5, pyL - 0.5);
-                if (pL.x >= pc.cursorRect.x && pL.x < pc.cursorRect.x + pc.cursorRect.z &&
-                    pL.y >= pc.cursorRect.y && pL.y < pc.cursorRect.y + pc.cursorRect.w) {
-                    b = blendCursor(b, pL);
+            barrier();
+
+            // 5-tap FidelityFX CAS: reuse rgb00..11 from VGPRs, reading only the 8 outer ring pixels from LDS
+            uint i00 = ty * 34u + tx;
+            uint i10 = i00 + 1u;
+            uint i01 = i00 + 34u;
+            uint i11 = i01 + 1u;
+            vec3 cas00 = casFilter(rgb00, sCasTile[i00 - 34u], rgb01, sCasTile[i00 - 1u], rgb10);
+            vec3 cas10 = casFilter(rgb10, sCasTile[i10 - 34u], rgb11, rgb00, sCasTile[i10 + 1u]);
+            vec3 cas01 = casFilter(rgb01, rgb00, sCasTile[i01 + 34u], sCasTile[i01 - 1u], rgb11);
+            vec3 cas11 = casFilter(rgb11, rgb10, sCasTile[i11 + 34u], rgb01, sCasTile[i11 + 1u]);
+            rgb00 = cas00;
+            rgb10 = cas10;
+            rgb01 = cas01;
+            rgb11 = cas11;
+
+            // Share sharpened right column with neighbor for AVCHROMA_LOC_LEFT
+            vec3 shufL0 = subgroupShuffleUp(rgb10, 1u);
+            vec3 shufL1 = subgroupShuffleUp(rgb11, 1u);
+            if (gl_SubgroupSize < 16u) {
+                if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u && gl_LocalInvocationID.x < 15u) {
+                    sSubR0[gl_LocalInvocationID.y] = rgb10;
+                    sSubR1[gl_LocalInvocationID.y] = rgb11;
+                }
+                barrier();
+            }
+            if (gl_LocalInvocationID.x == 0u) {
+                rgbL0 = sCasTile[ty * 34u + 0u];
+                rgbL1 = sCasTile[(ty + 1u) * 34u + 0u];
+            } else if (gl_SubgroupSize < 16u && gl_SubgroupInvocationID == 0u) {
+                rgbL0 = sSubR0[gl_LocalInvocationID.y];
+                rgbL1 = sSubR1[gl_LocalInvocationID.y];
+            } else {
+                rgbL0 = shufL0;
+                rgbL1 = shufL1;
+            }
+        } else {
+            // Standard scaled path: subgroupShuffleUp + Wave-0 LDS border
+            vec3 shufL0 = subgroupShuffleUp(rgb10, 1u);
+            vec3 shufL1 = subgroupShuffleUp(rgb11, 1u);
+
+            if (lid < 32u) {
+                uint tileX = gl_WorkGroupID.x * 32u;
+                uint tileY = gl_WorkGroupID.y * 32u;
+                float bx = pc.srcBasePx.x + float(min(tileX, pc.dstExtent.x - 2u)) * pc.srcStepPx.x;
+                float pxL = max(bx - pc.srcStepPx.x, pc.srcBasePx.x);
+                float pyL = pc.srcBasePx.y + float(min(tileY + lid, pc.dstExtent.y - 1u)) * pc.srcStepPx.y;
+                sBorder[lid] = sampleScaledAt(vec2(pxL, pyL), wideDownscale);
+            }
+            if (gl_SubgroupSize < 16u) {
+                if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u && gl_LocalInvocationID.x < 15u) {
+                    sSubR0[gl_LocalInvocationID.y] = rgb10;
+                    sSubR1[gl_LocalInvocationID.y] = rgb11;
                 }
             }
-            if (kConvertGamut || kSrcLinear) {
-                b = finishColor(b);
+            barrier();
+
+            if (gl_LocalInvocationID.x == 0u) {
+                rgbL0 = sBorder[gl_LocalInvocationID.y * 2u];
+                rgbL1 = sBorder[gl_LocalInvocationID.y * 2u + 1u];
+            } else if (gl_SubgroupSize < 16u && gl_SubgroupInvocationID == 0u) {
+                rgbL0 = sSubR0[gl_LocalInvocationID.y];
+                rgbL1 = sSubR1[gl_LocalInvocationID.y];
+            } else {
+                rgbL0 = shufL0;
+                rgbL1 = shufL1;
             }
-            sBorder[lid] = b;
         }
-        if (gl_SubgroupSize < 16u) {
-            if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u && gl_LocalInvocationID.x < 15u) {
-                sSubR0[gl_LocalInvocationID.y] = rgb10;
-                sSubR1[gl_LocalInvocationID.y] = rgb11;
-            }
-        }
-        barrier();
-
-        vec3 rgbL0, rgbL1;
-        if (gl_LocalInvocationID.x == 0u) {
-            rgbL0 = sBorder[gl_LocalInvocationID.y * 2u];
-            rgbL1 = sBorder[gl_LocalInvocationID.y * 2u + 1u];
-        } else if (gl_SubgroupSize < 16u && gl_SubgroupInvocationID == 0u) {
-            rgbL0 = sSubR0[gl_LocalInvocationID.y];
-            rgbL1 = sSubR1[gl_LocalInvocationID.y];
-        } else {
-            rgbL0 = shufL0;
-            rgbL1 = shufL1;
-        }
-
-        if (!inBounds) {
-            return;
-        }
-
-        chromaRgb = 0.125 * (rgbL0 + rgbL1 + rgb10 + rgb11) + 0.25 * (rgb00 + rgb01);
     }
 
-    vec3 yW = pc.yCoeffs.xyz;
-    vec4 ys = vec4(
-        dot(yW, rgb00),
-        dot(yW, rgb10),
-        dot(yW, rgb01),
-        dot(yW, rgb11)
-    ) + pc.yCoeffs.w;
+    vec4 ys;
+    float cb, cr;
 
-    float cb = dot(pc.cbCoeffs.xyz, chromaRgb) + pc.cbCoeffs.w;
-    float cr = dot(pc.crCoeffs.xyz, chromaRgb) + pc.crCoeffs.w;
+    if (kSharpChroma) {
+        const bool is2020 = (kDstBt2020Trc || kDstPq);
+        const float kr = is2020 ? 0.2627 : 0.2126;
+        const float kb = is2020 ? 0.0593 : 0.0722;
+        const float kg = 1.0 - kr - kb;
+        const vec3 yW0  = vec3(kr, kg, kb);
+        const vec3 cbW0 = vec3(-kr, -kg, 1.0 - kb) / (2.0 * (1.0 - kb));
+        const vec3 crW0 = vec3(1.0 - kr, -kg, -kb) / (2.0 * (1.0 - kr));
+
+        vec3 chromaRgb = 0.125 * (rgbL0 + rgbL1 + rgb10 + rgb11) + 0.25 * (rgb00 + rgb01);
+        vec4 ysNorm = vec4(dot(yW0, rgb00), dot(yW0, rgb10), dot(yW0, rgb01), dot(yW0, rgb11));
+        float cbNorm = dot(cbW0, chromaRgb);
+        float crNorm = dot(crW0, chromaRgb);
+
+        sharpYuvRefine(rgb00, rgb10, rgb01, rgb11, rgbL0, rgbL1, ysNorm, cbNorm, crNorm);
+
+        // Map normalized Y' [0..1] and Cb'/Cr' [-0.5..+0.5] using exact push-constant range scale/offset
+        const float yScale = pc.yCoeffs.x + pc.yCoeffs.y + pc.yCoeffs.z;
+        const float cScale = pc.cbCoeffs.z * (2.0 * (1.0 - kb));
+        ys = ysNorm * yScale + pc.yCoeffs.w;
+        cb = cbNorm * cScale + pc.cbCoeffs.w;
+        cr = crNorm * cScale + pc.crCoeffs.w;
+    } else {
+        // MPEG-2 / AVCHROMA_LOC_LEFT 3x2 anti-aliased chroma filter:
+        // horizontal [1, 2, 1]/4 centered on left column, vertical [1, 1]/2
+        vec3 chromaRgb = 0.125 * (rgbL0 + rgbL1 + rgb10 + rgb11) + 0.25 * (rgb00 + rgb01);
+        vec3 yW = pc.yCoeffs.xyz;
+        ys = vec4(
+            dot(yW, rgb00),
+            dot(yW, rgb10),
+            dot(yW, rgb01),
+            dot(yW, rgb11)
+        ) + pc.yCoeffs.w;
+        cb = dot(pc.cbCoeffs.xyz, chromaRgb) + pc.cbCoeffs.w;
+        cr = dot(pc.crCoeffs.xyz, chromaRgb) + pc.crCoeffs.w;
+    }
+
+    if (!inBounds) {
+        return;
+    }
+
+    // Zero-barrier, zero-LDS stratified 32x32 tile sampling for GPU scene-cut detection:
+    // Lane 0 of every workgroup (2,040 tiles @ 1080p, 8,160 @ 4K) emits its un-quantized 2x2
+    // block into L2-cached DEVICE_LOCAL SceneStatsBuf (zero subgroup ops, zero barriers,
+    // preserves bimodal histogram contrast, identical across Wave32/Wave64/SIMD8).
+    if (kSceneDetect && gl_LocalInvocationIndex == 0u) {
+        float sy  = clamp(0.25 * (ys.x + ys.y + ys.z + ys.w), 0.0, 1.0);
+        float scb = clamp(cb, 0.0, 1.0);
+        float scr = clamp(cr, 0.0, 1.0);
+        uint gx = min(15u, (base.x * 16u) / max(pc.dstExtent.x, 1u));
+        uint gy = min(8u,  (base.y * 9u)  / max(pc.dstExtent.y, 1u));
+        atomicAdd(uScene.grid[gy * 16u + gx], uint(sy * 255.0 + 0.5));
+        atomicAdd(uScene.histY[min(63u, uint(sy * 63.99))],   1u);
+        atomicAdd(uScene.histCb[min(15u, uint(scb * 15.99))], 1u);
+        atomicAdd(uScene.histCr[min(15u, uint(scr * 15.99))], 1u);
+    }
 
 #if P010
     ys = round(clamp(ys, 0.0, 1.0) * 1023.0) * (64.0 / 65535.0);

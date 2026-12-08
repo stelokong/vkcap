@@ -51,6 +51,9 @@ public:
     /// Non-blocking query of the current CRTC mode refresh rate (for mid-recording modeset changes).
     std::optional<double> query_refresh_hz() const noexcept;
 
+    /// Non-blocking query of whether DRM HDR_OUTPUT_METADATA currently reports ST.2084 PQ active.
+    std::optional<bool> query_hdr_active() const noexcept;
+
     const KmsDisplayInfo &display() const noexcept;
 
 private:

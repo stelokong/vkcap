@@ -24,6 +24,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/mastering_display_metadata.h>
 }
 
 using namespace vkcap;
@@ -420,7 +421,7 @@ void test_cli_and_privileges() {
                 check(apply_profile(cd, "default", q4_b).has_value(), "apply default q4+B");
                 check(cd.b_depth == 2, "default enables b_depth=2 when GPU supports B-frames");
                 check(apply_profile(cg, "gameplay", q4_b).has_value(), "apply gameplay q4+B");
-                check(cg.b_depth == 1 && cg.quality == 1, "gameplay keeps b_depth=1 & fast_hq=1");
+                check(cg.b_depth == 2 && cg.quality == 1, "gameplay uses b_depth=2 (B-frames supported) & fast_hq=1");
                 check(apply_profile(cm, "master", q4_b).has_value(), "apply master q4+B");
                 check(cm.b_depth == 2 && cm.quality == 3, "master uses max_q=3 & b_depth=2");
                 check(apply_profile(cl, "low-latency", q4_b).has_value(), "apply low-latency q4+B");
@@ -503,14 +504,14 @@ void test_cli_and_privileges() {
         const std::filesystem::path tmp_conf = "/tmp/vkcap_test_defaults.conf";
         std::filesystem::remove(tmp_conf);
 
-        // 1) Quick setup with custom volumes (80% sys, 200% mic) + save as personal defaults
+        // 1) Quick setup (SDR) with custom volumes (80% sys, 200% mic) + save as personal defaults
         {
             auto mics_res = AudioCapture::enumerate_microphones();
             const bool has_mics = mics_res && !mics_res->empty();
             Config ic;
-            // mode=1(quick), disp=1, profile=2(gameplay 120fps), sys_audio=y, sys_vol=80%,
+            // mode=1(quick), disp=1, hdr=n, profile=2(gameplay 120fps), sys_audio=y, sys_vol=80%,
             // mic=y, [mic_choice=1 if mics listed], mic_vol=200%, cursor=n, res=1920x1080, out=wiz_out.mp4, save=y
-            std::string script = std::string("1\n1\n2\ny\n80%\ny\n") +
+            std::string script = std::string("1\n1\nn\n2\ny\n80%\ny\n") +
                                  (has_mics ? "1\n" : "") +
                                  "200%\nn\n1920x1080\nwiz_out.mp4\ny\n";
             std::istringstream in(script);
@@ -518,6 +519,7 @@ void test_cli_and_privileges() {
             auto w = run_interactive_setup(ic, "vkcap", in, out, tmp_conf);
             check(w.has_value() && *w, "quick wizard confirmed");
             check(ic.display == (*disps)[0].connector_name, "quick display 1");
+            check(ic.hdr == ((*disps)[0].hdr_metadata.active ? HdrMode::Off : HdrMode::Auto), "quick SDR choice recorded cleanly");
             check(ic.profile == "gameplay" && ic.fps == 120, "quick profile gameplay 120fps");
             check(ic.audio && ic.capture_system_audio && ic.capture_mic, "quick sys + mic");
             check(std::abs(ic.system_volume_pct - 80.0) < 1e-6, "quick sys volume 80%");
@@ -543,17 +545,17 @@ void test_cli_and_privileges() {
             check(out.str().find("Setup mode:") == std::string::npos, "does not ask basic/advanced when using saved defaults");
         }
 
-        // 3) Decline saved defaults -> Advanced setup -> decline saving (must preserve previous saved defaults!)
+        // 3) Decline saved defaults -> Advanced setup (SDR) -> decline saving (must preserve previous saved defaults!)
         {
             Config ic3;
-            // use_saved=n, mode=2(advanced), disp=1, dev=0, codec=2(hevc), pixfmt=2(p010), res=native, fps=90, cursor=y, dur=10,
+            // use_saved=n, mode=2(advanced), disp=1, dev=0, hdr=2(SDR), codec=2(hevc), pixfmt=2(p010), res=native, fps=90, cursor=y, dur=10,
             // rc=1(vbr), bitrate=30M, max_br=45M, quality=2, tune=1(hq), usage=1(record), content=2(desktop),
-            // idr=180, async=4, b_depth=1, qsz=6, gamut=2(edid opt-in), cs=1(bt709), range=2(full),
+            // idr=180, async=4, b_depth=1, qsz=6, scene_cut=y, gamut=2(edid opt-in), cs=1(bt709), range=2(full), sharp_chroma=y,
             // sys_audio=y, sys_vol=125, mic=n, acodec=3(flac), out=adv.mkv, save=n
             std::istringstream in(
-                "n\n2\n1\n0\n2\n2\nnative\n90\ny\n10\n"
+                "n\n2\n1\n0\n2\n2\n2\nnative\n90\ny\n10\n"
                 "1\n30M\n45M\n2\n1\n1\n2\n"
-                "180\n4\n1\n6\n2\n1\n2\n"
+                "180\n4\n1\n6\ny\n2\n1\n2\ny\n"
                 "y\n125\nn\n3\nadv.mkv\nn\n");
             std::ostringstream out;
             auto w3 = run_interactive_setup(ic3, "vkcap", in, out, tmp_conf);
@@ -562,8 +564,10 @@ void test_cli_and_privileges() {
             check(ic3.fps == 90 && ic3.duration_sec == 10.0, "advanced fps/duration");
             check(ic3.rc == RateControl::Vbr && ic3.bitrate == 30'000'000 && ic3.max_bitrate == 45'000'000, "advanced vbr");
             check(ic3.quality == 2 && ic3.content == Content::Desktop && ic3.idr_interval == 180, "advanced tuning");
+            check(ic3.scene_cut && ic3.hdr == HdrMode::Off && ic3.sharp_chroma, "advanced scene-cut/hdr/sharp-chroma");
             check(ic3.input_gamut == InputGamut::Edid && ic3.color_range == ColorRange::Full, "advanced color");
             check(out.str().find("--input-gamut edid") != std::string::npos, "advanced CLI includes opt-in --input-gamut edid");
+            check(out.str().find("--sharp-chroma") != std::string::npos, "advanced CLI includes --sharp-chroma");
             check(std::abs(ic3.system_volume_pct - 125.0) < 1e-6 && !ic3.capture_mic, "advanced audio vol");
             check(ic3.audio_codec == AudioCodec::Flac, "advanced audio codec flac");
             check(ic3.output_path == "adv.mkv", "advanced output");
@@ -572,6 +576,49 @@ void test_cli_and_privileges() {
             auto reloaded = load_user_defaults(tmp_conf);
             check(reloaded.has_value() && reloaded->has_value(), "previous defaults preserved");
             check((*reloaded)->fps == 120 && (*reloaded)->codec == Codec::Av1, "previous defaults not overwritten");
+        }
+
+        // 3b) Quick setup (HDR10) & Advanced setup (HDR10): verify auto-P010, BT.2020, limited, no SDR prompts
+        {
+            const bool disp0_has_lut = (*disps)[0].hdr_metadata.crtc_gamma_lut_active;
+            // Quick HDR10: use_saved=n, mode=1(quick), disp=1, hdr=y, profile=1(default), sys=n, mic=n, cur=y, res=native, out=qhdr.mkv, save=n
+            Config iq_hdr;
+            std::istringstream in_qh("n\n1\n1\ny\n1\nn\nn\ny\n\nqhdr.mkv\nn\n");
+            std::ostringstream out_qh;
+            auto wqh = run_interactive_setup(iq_hdr, "vkcap", in_qh, out_qh, tmp_conf);
+            check(wqh.has_value() && *wqh, "quick HDR10 wizard confirmed");
+            check(iq_hdr.hdr != HdrMode::Off, "quick HDR10 enabled");
+            check(iq_hdr.pixfmt == PixelFormat::P010 && iq_hdr.color_space == ColorSpace::Bt2020 &&
+                  iq_hdr.color_range == ColorRange::Limited && !iq_hdr.dither, "quick HDR10 enforces P010 BT.2020 limited");
+
+            // Advanced HDR10: use_saved=n, mode=2(adv), disp=1, dev=0, hdr=3(pq), codec=1(av1) [pixfmt auto-p010],
+            // res=native, fps=60, cursor=y, dur=0, rc=1(vbr), br=default, max_br=default, quality=default,
+            // tune=1, usage=1, content=1, idr=0, async=4, b_depth=default, qsz=4, scene_cut=y,
+            // [if !disp0_has_lut: cursor_nits=250, scrgb_nits=100], sharp_chroma=n, sys=n, mic=n, out=ahdr.mkv, save=n
+            Config ia_hdr;
+            std::string ah_script =
+                std::string("n\n2\n1\n0\n3\n1\n\n60\ny\n0\n"
+                            "1\n\n\n\n1\n1\n1\n0\n4\n\n4\ny\n") +
+                (disp0_has_lut ? "" : "250\n100\n") +
+                "n\nn\nn\nahdr.mkv\nn\n";
+            std::istringstream in_ah(ah_script);
+            std::ostringstream out_ah;
+            auto wah = run_interactive_setup(ia_hdr, "vkcap", in_ah, out_ah, tmp_conf);
+            check(wah.has_value() && *wah, "advanced HDR10 wizard confirmed");
+            check(ia_hdr.hdr == HdrMode::Pq && ia_hdr.pixfmt == PixelFormat::P010 &&
+                  ia_hdr.color_space == ColorSpace::Bt2020 && ia_hdr.color_range == ColorRange::Limited && !ia_hdr.dither,
+                  "advanced HDR10 sets P010 BT.2020 limited without SDR prompts");
+            if (!disp0_has_lut) {
+                check(std::abs(ia_hdr.hdr_sdr_nits - 250.0f) < 1e-3f && std::abs(ia_hdr.hdr_scrgb_nits - 100.0f) < 1e-3f,
+                      "advanced HDR10 captures cursor & scRGB nit settings when CRTC LUT is inactive");
+                check(out_ah.str().find("--hdr pq --hdr-sdr-nits 250 --hdr-scrgb-nits 100") != std::string::npos,
+                      "advanced HDR10 CLI emits nit flags");
+            } else {
+                check(out_ah.str().find("active CRTC GAMMA_LUT") != std::string::npos,
+                      "advanced HDR10 skips redundant nit prompts when CRTC GAMMA_LUT is active");
+            }
+            check(out_ah.str().find("Input framebuffer gamut:") == std::string::npos,
+                  "advanced HDR10 skips irrelevant SDR gamut prompt");
         }
 
         // 4) Cancel via 'q'
@@ -972,10 +1019,810 @@ void test_fp16_bt2020_and_bframes() {
         comp_ms);
 }
 
+void test_experimental_features_unit() {
+    // 1) Profile defaults: gameplay/gameplay-10bit b_depth=2 when B-frames supported;
+    //    desktop/master enable sharp_chroma; low-latency disables scene_cut.
+    {
+        ProfileTarget target_b{};
+        target_b.av1.supports_b_frames = true;
+        Config cg{}, cg10{}, cd{}, cm{}, cll{};
+        check(apply_profile(cg, "gameplay", target_b).has_value(), "apply gameplay");
+        check(apply_profile(cg10, "gameplay-10bit", target_b).has_value(), "apply gameplay-10bit");
+        check(apply_profile(cd, "desktop", target_b).has_value(), "apply desktop");
+        check(apply_profile(cm, "master", target_b).has_value(), "apply master");
+        check(apply_profile(cll, "low-latency", target_b).has_value(), "apply low-latency");
+        check(cg.b_depth == 2 && cg10.b_depth == 2, "gameplay profiles default to b_depth=2 when GPU supports B-frames");
+        check(!cg.sharp_chroma && cd.sharp_chroma && cm.sharp_chroma, "desktop & master enable sharp_chroma by default");
+        check(cg.scene_cut && cd.scene_cut && cm.scene_cut && !cll.scene_cut, "scene_cut enabled except low-latency");
+
+        ProfileTarget target_nob{};
+        target_nob.av1.supports_b_frames = false;
+        Config cg_nob{};
+        check(apply_profile(cg_nob, "gameplay", target_nob).has_value(), "apply gameplay without B-frames");
+        check(cg_nob.b_depth == 1, "gameplay falls back to b_depth=1 when GPU lacks B-frame support");
+    }
+
+    // 2) CLI parsing & overrides for --hdr, --sharp-chroma, --sharpen, --scene-cut
+    {
+        const char *argv_hdr[] = {
+            "vkcap", "--hdr", "auto", "--hdr-sdr-nits", "250", "--hdr-scrgb-nits", "100",
+            "--sharp-chroma", "--sharpen", "0.35", "--no-scene-cut", "-o", "hdr.mkv"
+        };
+        auto c = parse_args(static_cast<int>(std::size(argv_hdr)), const_cast<char **>(argv_hdr));
+        check(c.has_value(), "parse new quality & HDR flags");
+        check(c->hdr == HdrMode::Auto, "--hdr auto");
+        check(std::abs(c->hdr_sdr_nits - 250.0f) < 1e-3f, "--hdr-sdr-nits 250");
+        check(std::abs(c->hdr_scrgb_nits - 100.0f) < 1e-3f, "--hdr-scrgb-nits 100");
+        check(c->sharp_chroma && c->sharp_chroma_explicit, "--sharp-chroma");
+        check(std::abs(c->sharpen - 0.35f) < 1e-3f, "--sharpen 0.35");
+        check(!c->scene_cut && c->scene_cut_explicit, "--no-scene-cut");
+
+        // Verify default --hdr is auto and --hdr off forces SDR
+        const char *argv_hdr_def[] = {"vkcap", "-o", "def.mkv"};
+        auto c_hdef = parse_args(static_cast<int>(std::size(argv_hdr_def)), const_cast<char **>(argv_hdr_def));
+        check(c_hdef.has_value() && c_hdef->hdr == HdrMode::Auto, "default --hdr is auto");
+        const char *argv_hdr_off[] = {"vkcap", "--hdr", "off", "-o", "off.mkv"};
+        auto c_hoff = parse_args(static_cast<int>(std::size(argv_hdr_off)), const_cast<char **>(argv_hdr_off));
+        check(c_hoff.has_value() && c_hoff->hdr == HdrMode::Off, "--hdr off forces SDR");
+
+        const char *argv_over[] = {"vkcap", "-p", "desktop", "--no-sharp-chroma", "-o", "d.mkv"};
+        auto c2 = parse_args(static_cast<int>(std::size(argv_over)), const_cast<char **>(argv_over));
+        check(c2.has_value() && !c2->sharp_chroma, "--no-sharp-chroma overrides desktop profile");
+
+        const char *argv_ll[] = {"vkcap", "-p", "low-latency", "--scene-cut", "-o", "ll.mkv"};
+        auto c3 = parse_args(static_cast<int>(std::size(argv_ll)), const_cast<char **>(argv_ll));
+        check(c3.has_value() && c3->scene_cut, "--scene-cut overrides low-latency profile");
+
+        const char *bad_hdr[] = {"vkcap", "--hdr", "dolby", "-o", "x.mkv"};
+        check(!parse_args(static_cast<int>(std::size(bad_hdr)), const_cast<char **>(bad_hdr)).has_value(),
+              "reject unknown --hdr mode");
+        const char *bad_sharp[] = {"vkcap", "--sharpen", "1.5", "-o", "x.mkv"};
+        check(!parse_args(static_cast<int>(std::size(bad_sharp)), const_cast<char **>(bad_sharp)).has_value(),
+              "reject --sharpen > 1.0");
+    }
+
+    // 3) user_config round-trip for new fields
+    {
+        const std::filesystem::path tmp_u = "/tmp/vkcap_test_exp_defaults.conf";
+        std::filesystem::remove(tmp_u);
+        Config sc{};
+        sc.hdr = HdrMode::Auto;
+        sc.hdr_sdr_nits = 240.0f;
+        sc.hdr_scrgb_nits = 80.0f;
+        sc.sharp_chroma = true;
+        sc.sharpen = 0.4f;
+        sc.scene_cut = false;
+        sc.output_path = "exp.mkv";
+        check(save_user_defaults(sc, tmp_u).has_value(), "save experimental user defaults");
+        auto ld = load_user_defaults(tmp_u);
+        std::filesystem::remove(tmp_u);
+        check(ld.has_value() && ld->has_value(), "load experimental user defaults");
+        check((*ld)->hdr == HdrMode::Auto, "hdr round-trip");
+        check(std::abs((*ld)->hdr_sdr_nits - 240.0f) < 1e-3f, "hdr_sdr_nits round-trip");
+        check((*ld)->sharp_chroma && (*ld)->sharp_chroma_explicit, "sharp_chroma round-trip");
+        check(std::abs((*ld)->sharpen - 0.4f) < 1e-3f, "sharpen round-trip");
+        check(!(*ld)->scene_cut && (*ld)->scene_cut_explicit, "scene_cut round-trip");
+    }
+
+    // 4) SceneCutDetector unit tests: steady motion, hard cut, cooldown, pure chroma cut, and max_gop sync
+    {
+        auto make_stats = [](uint32_t base_luma, uint32_t bin, uint32_t cb_bin, uint32_t cr_bin, uint32_t blocks_per_cell) {
+            SceneStats s{};
+            s.valid = true;
+            s.total_blocks = blocks_per_cell * static_cast<uint32_t>(SceneStats::kGridCells);
+            for (size_t i = 0; i < SceneStats::kGridCells; ++i) {
+                s.grid[i] = blocks_per_cell * base_luma;
+            }
+            s.hist[bin % SceneStats::kHistBins] = s.total_blocks;
+            s.hist_cb[cb_bin % SceneStats::kChromaBins] = s.total_blocks;
+            s.hist_cr[cr_bin % SceneStats::kChromaBins] = s.total_blocks;
+            return s;
+        };
+
+        SceneCutDetector det(60, 120);  // min_gop = 30, max_gop = 120
+        check(det.min_gop() == 30 && det.max_gop() == 120, "SceneCutDetector 60fps min_gop=30 max_gop=120");
+        // 35 frames of gentle brightness drift: no cuts
+        for (uint32_t f = 0; f < 35; ++f) {
+            uint32_t lum = 60 + (f % 4);
+            check(!det.update(make_stats(lum, 15, 8, 8, 100)), "steady motion does not trigger scene cut");
+        }
+        check(det.cuts_detected() == 0, "zero cuts on steady motion");
+        // Sudden cut to bright scene: must trigger!
+        check(det.update(make_stats(220, 55, 8, 8, 100)), "hard cut triggers forced keyframe");
+        check(det.cuts_detected() == 1, "1 cut recorded");
+        // Immediate flash back 1 frame later (within cooldown): must be suppressed!
+        check(!det.update(make_stats(40, 10, 8, 8, 100)), "strobe flash during cooldown suppressed");
+        check(det.cuts_detected() == 1, "cooldown kept cut count at 1");
+        // Wait out cooldown with steady frames, then trigger pure chroma cut (same luma, red -> blue!)
+        for (uint32_t f = 0; f < 30; ++f) {
+            check(!det.update(make_stats(120, 30, 3, 13, 100)), "steady red frames");
+        }
+        check(det.update(make_stats(120, 30, 13, 3, 100)), "pure chroma cut at identical luma triggers");
+        check(det.cuts_detected() == 2, "2 cuts recorded (including pure chroma cut)");
+
+        // Sync with periodic max_gop=120: after 120 steady frames, natural IDR resets counter -> immediate cut suppressed
+        for (uint32_t f = 0; f < 120; ++f) {
+            check(!det.update(make_stats(120, 30, 13, 3, 100)), "120 steady frames until periodic IDR");
+        }
+        check(!det.update(make_stats(230, 58, 8, 8, 100)), "cut right after natural periodic IDR suppressed by cooldown");
+        check(det.cuts_detected() == 2, "no double-IDR after periodic max_gop");
+    }
+
+    // 5) DRM S31.32 sign-magnitude CTM decoding
+    {
+        check(std::abs(decode_drm_ctm_s31_32(uint64_t{1} << 32) - 1.0) < 1e-9, "S31.32 +1.0");
+        check(std::abs(decode_drm_ctm_s31_32((uint64_t{1} << 63) | (uint64_t{1} << 31)) - (-0.5)) < 1e-9, "S31.32 -0.5");
+        check(std::abs(decode_drm_ctm_s31_32((uint64_t{2} << 32) | (uint64_t{1} << 30)) - 2.25) < 1e-9, "S31.32 +2.25");
+        check(std::abs(decode_drm_ctm_s31_32(0u)) < 1e-9, "S31.32 0.0");
+        check(std::abs(decode_drm_ctm_s31_32(uint64_t{1} << 63)) < 1e-9, "S31.32 -0.0");
+    }
+
+    std::cout << "[PASS] test_experimental_features_unit\n";
+}
+
+void test_sharp_chroma_and_cas() {
+    // 1) SharpYUV 1080p NV12 & P010
+    for (PixelFormat pf : {PixelFormat::Nv12, PixelFormat::P010}) {
+        const std::string out_path = std::format("/tmp/vkcap_test_sharpyuv_{}.mkv",
+                                                 pf == PixelFormat::P010 ? "p010" : "nv12");
+        std::filesystem::remove(out_path);
+        Config cfg;
+        cfg.output_path = out_path;
+        cfg.fps = 60;
+        cfg.pixfmt = pf;
+        cfg.sharp_chroma = true;
+        cfg.capture_cursor = true;
+
+        auto vk = *VulkanCompute::create(cfg);
+        check(vk->configure_output(1920, 1080).has_value(), "sharpyuv configure_output");
+        auto enc = *VideoEncoder::open(cfg, 1920, 1080, vk->hw_device_ref(), vk->hw_frames_ref(), false);
+        auto db = *vk->create_test_dmabuf(1920, 1080, 0, false);
+        auto cur = *vk->create_test_dmabuf(64, 64, 0, true);
+        for (uint32_t i = 0; i < 30; ++i) {
+            KmsFrame kf{};
+            kf.primary.inode_key = db.inode_key;
+            kf.primary.drm_fourcc = DRM_FORMAT_ARGB8888;
+            kf.primary.width = 1920;
+            kf.primary.height = 1080;
+            kf.primary.drm_modifier = db.modifier;
+            kf.primary.has_modifier = true;
+            kf.primary.owns_fds = false;
+            kf.primary.num_planes = 1;
+            kf.primary.planes[0].fd = db.fd;
+            kf.primary.planes[0].stride = db.stride;
+            kf.primary.planes[0].size = db.stride * 1080;
+
+            kf.cursor.visible = true;
+            kf.cursor.x = 120 + static_cast<int32_t>(i * 3);
+            kf.cursor.y = 80;
+            kf.cursor.width = 64;
+            kf.cursor.height = 64;
+            kf.cursor.surface.inode_key = cur.inode_key;
+            kf.cursor.surface.drm_fourcc = DRM_FORMAT_ARGB8888;
+            kf.cursor.surface.width = 64;
+            kf.cursor.surface.height = 64;
+            kf.cursor.surface.drm_modifier = cur.modifier;
+            kf.cursor.surface.has_modifier = true;
+            kf.cursor.surface.owns_fds = false;
+            kf.cursor.surface.num_planes = 1;
+            kf.cursor.surface.planes[0].fd = cur.fd;
+            kf.cursor.surface.planes[0].stride = cur.stride;
+            kf.cursor.surface.planes[0].size = cur.stride * 64;
+
+            auto fres = vk->process_frame(kf);
+            check(fres.has_value(), "sharpyuv process_frame");
+            AVFrame *avf = *fres;
+            check(enc->encode_frame(avf, static_cast<int64_t>(i)).has_value(), "sharpyuv encode_frame");
+            av_frame_free(&avf);
+        }
+        check(enc->finish().has_value(), "sharpyuv finish");
+        vk->destroy_test_dmabuf(db);
+        vk->destroy_test_dmabuf(cur);
+        verify_av1_container(out_path, 1920, 1080, 30, false);
+        std::filesystem::remove(out_path);
+        auto cst = vk->stats();
+        double comp_ms = (static_cast<double>(cst.total_compute_ns) / static_cast<double>(cst.frames_processed)) / 1e6;
+        std::cout << std::format("[PASS] sharpyuv_{} (1920x1080): 30 frames, compute {:.3f} ms/f\n",
+                                 pf == PixelFormat::P010 ? "p010" : "nv12", comp_ms);
+    }
+
+    // 2) FidelityFX CAS sharpening on 4K -> 1080p downscale
+    {
+        const std::string out_path = "/tmp/vkcap_test_cas_4k_1080p.mkv";
+        std::filesystem::remove(out_path);
+        Config cfg;
+        cfg.output_path = out_path;
+        cfg.fps = 60;
+        cfg.pixfmt = PixelFormat::Nv12;
+        cfg.sharpen = 0.4f;
+        cfg.sharp_chroma = true;
+        cfg.capture_cursor = true;
+
+        auto vk = *VulkanCompute::create(cfg);
+        check(vk->configure_output(1920, 1080).has_value(), "cas configure_output");
+        auto enc = *VideoEncoder::open(cfg, 1920, 1080, vk->hw_device_ref(), vk->hw_frames_ref(), false);
+        auto db = *vk->create_test_dmabuf(3840, 2160, 0, false);
+        auto cur = *vk->create_test_dmabuf(64, 64, 0, true);
+        for (uint32_t i = 0; i < 30; ++i) {
+            KmsFrame kf{};
+            kf.primary.inode_key = db.inode_key;
+            kf.primary.drm_fourcc = DRM_FORMAT_ARGB8888;
+            kf.primary.width = 3840;
+            kf.primary.height = 2160;
+            kf.primary.drm_modifier = db.modifier;
+            kf.primary.has_modifier = true;
+            kf.primary.owns_fds = false;
+            kf.primary.num_planes = 1;
+            kf.primary.planes[0].fd = db.fd;
+            kf.primary.planes[0].stride = db.stride;
+            kf.primary.planes[0].size = db.stride * 2160;
+
+            kf.cursor.visible = true;
+            kf.cursor.x = 200;
+            kf.cursor.y = 200;
+            kf.cursor.width = 64;
+            kf.cursor.height = 64;
+            kf.cursor.surface.inode_key = cur.inode_key;
+            kf.cursor.surface.drm_fourcc = DRM_FORMAT_ARGB8888;
+            kf.cursor.surface.width = 64;
+            kf.cursor.surface.height = 64;
+            kf.cursor.surface.drm_modifier = cur.modifier;
+            kf.cursor.surface.has_modifier = true;
+            kf.cursor.surface.owns_fds = false;
+            kf.cursor.surface.num_planes = 1;
+            kf.cursor.surface.planes[0].fd = cur.fd;
+            kf.cursor.surface.planes[0].stride = cur.stride;
+            kf.cursor.surface.planes[0].size = cur.stride * 64;
+
+            auto fres = vk->process_frame(kf);
+            check(fres.has_value(), "cas process_frame");
+            AVFrame *avf = *fres;
+            check(enc->encode_frame(avf, static_cast<int64_t>(i)).has_value(), "cas encode_frame");
+            av_frame_free(&avf);
+        }
+        check(enc->finish().has_value(), "cas finish");
+        vk->destroy_test_dmabuf(db);
+        vk->destroy_test_dmabuf(cur);
+        verify_av1_container(out_path, 1920, 1080, 30, false);
+        std::filesystem::remove(out_path);
+        auto cst = vk->stats();
+        double comp_ms = (static_cast<double>(cst.total_compute_ns) / static_cast<double>(cst.frames_processed)) / 1e6;
+        std::cout << std::format("[PASS] cas_sharpen_4k_to_1080p (sharpen=0.40 + sharpyuv): 30 frames, compute {:.3f} ms/f\n",
+                                 comp_ms);
+    }
+}
+
+void test_scene_cut_forced_idr() {
+    const std::string out_path = "/tmp/vkcap_test_scenecut_idr.mkv";
+    std::filesystem::remove(out_path);
+
+    Config cfg;
+    cfg.output_path = out_path;
+    cfg.fps = 60;
+    cfg.idr_interval = 240;  // Large fixed GOP so only scene-cut can trigger a mid-stream IDR
+    cfg.b_depth = 2;
+    cfg.scene_cut = true;
+    cfg.capture_cursor = false;
+
+    auto vk = *VulkanCompute::create(cfg);
+    check(vk->scene_detect_enabled(), "GPU scene-cut detection enabled");
+    check(vk->configure_output(1280, 720).has_value(), "scenecut configure_output");
+    auto enc = *VideoEncoder::open(cfg, 1280, 720, vk->hw_device_ref(), vk->hw_frames_ref(), false);
+
+    auto scene_a = *vk->create_test_dmabuf(1280, 720, 0, false, false, false, 0);
+    auto scene_b = *vk->create_test_dmabuf(1280, 720, 0, false, false, false, 1);
+
+    SceneCutDetector det(cfg.fps);
+    uint32_t detected_at = UINT32_MAX;
+    for (uint32_t i = 0; i < 70; ++i) {
+        const auto &db = (i < 35) ? scene_a : scene_b;
+        KmsFrame kf{};
+        kf.primary.inode_key = db.inode_key;
+        kf.primary.drm_fourcc = DRM_FORMAT_ARGB8888;
+        kf.primary.width = 1280;
+        kf.primary.height = 720;
+        kf.primary.drm_modifier = db.modifier;
+        kf.primary.has_modifier = true;
+        kf.primary.owns_fds = false;
+        kf.primary.num_planes = 1;
+        kf.primary.planes[0].fd = db.fd;
+        kf.primary.planes[0].stride = db.stride;
+        kf.primary.planes[0].size = db.stride * 720;
+
+        SceneStats stats{};
+        auto fres = vk->process_frame(kf, &stats);
+        check(fres.has_value(), "scenecut process_frame");
+        check(stats.valid && stats.total_blocks > 0, "GPU emitted valid scene stats");
+        bool force_kf = det.update(stats);
+        if (force_kf) detected_at = i;
+
+        AVFrame *avf = *fres;
+        check(enc->encode_frame(avf, static_cast<int64_t>(i), force_kf).has_value(), "scenecut encode_frame");
+        av_frame_free(&avf);
+    }
+    check(enc->finish().has_value(), "scenecut finish");
+    vk->destroy_test_dmabuf(scene_a);
+    vk->destroy_test_dmabuf(scene_b);
+
+    check(det.cuts_detected() == 1 && detected_at == 35, "GPU scene-cut detected exactly at frame 35");
+
+    // Verify the output MKV bitstream has keyframes at frame 0 AND frame 35 (in 1/1000 MKV ms units)
+    AVFormatContext *fmt = nullptr;
+    check(avformat_open_input(&fmt, out_path.c_str(), nullptr, nullptr) == 0, "scenecut open mkv");
+    check(avformat_find_stream_info(fmt, nullptr) >= 0, "scenecut find_stream_info");
+    int vidx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    check(vidx >= 0, "scenecut find video stream");
+    AVStream *st = fmt->streams[vidx];
+    AVPacket *pkt = av_packet_alloc();
+    std::vector<int64_t> kf_frames;
+    while (av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index == vidx && (pkt->flags & AV_PKT_FLAG_KEY) != 0) {
+            const int64_t fnum = std::llround(static_cast<double>(pkt->pts) * av_q2d(st->time_base) * 60.0);
+            kf_frames.push_back(fnum);
+        }
+        av_packet_unref(pkt);
+    }
+    av_packet_free(&pkt);
+    avformat_close_input(&fmt);
+
+    check(kf_frames.size() == 2 && kf_frames[0] == 0 && std::abs(kf_frames[1] - 35) <= 1,
+          "forced IDR keyframe present at frame 0 and scene-cut frame 35");
+    verify_av1_container(out_path, 1280, 720, 70, false);
+    std::filesystem::remove(out_path);
+    std::cout << std::format("[PASS] scene_cut_forced_idr (70 frames, b_depth=2, cut@{}, keyframes=[{},{}])\n",
+                             detected_at, kf_frames[0], kf_frames[1]);
+}
+
+void test_hdr10_pq_pipeline() {
+    const std::string out_path = "/tmp/vkcap_test_hdr10_pq.mkv";
+    std::filesystem::remove(out_path);
+
+    Config cfg;
+    cfg.output_path = out_path;
+    cfg.fps = 60;
+    cfg.pixfmt = PixelFormat::P010;
+    cfg.color_space = ColorSpace::Bt2020;
+    cfg.color_range = ColorRange::Limited;
+    cfg.dither = false;
+    cfg.hdr = HdrMode::Pq;
+    cfg.hdr_sdr_nits = 203.0f;
+    cfg.hdr_scrgb_nits = 80.0f;
+    cfg.b_depth = 4;  // Also exercise AV1 maxActiveReferencePictures<=2 safety clamp!
+    cfg.b_depth_explicit = true;
+    cfg.capture_cursor = true;
+
+    HdrMetadata meta{};
+    meta.active = true;
+    meta.eotf = 2;
+    meta.has_primaries = true;
+    meta.max_display_nits = 1000.0;
+    meta.min_display_nits = 0.0005;
+    meta.max_cll = 800;
+    meta.max_fall = 300;
+
+    auto vk = *VulkanCompute::create(cfg, false, {1, 0, 0, 0, 1, 0, 0, 0, 1}, {}, true);
+    check(vk->hdr_pq_enabled(), "VulkanCompute HDR10 PQ mode enabled");
+    check(vk->configure_output(1280, 720).has_value(), "hdr10 configure_output");
+    auto enc = *VideoEncoder::open(cfg, 1280, 720, vk->hw_device_ref(), vk->hw_frames_ref(), false, true, &meta);
+
+    // Exercise BOTH compositor scanout paths seamlessly in one stream:
+    //   Frames 0..14  : FP16 linear scRGB (KWin / Wayland composited HDR desktop) + SDR HW cursor
+    //   Frames 15..29 : XRGB2101010 pre-encoded ST.2084 PQ (direct-scanout HDR game) + SDR HW cursor
+    auto fp16_db = *vk->create_test_dmabuf(1280, 720, 0, false, true, false);
+    auto pq10_db = *vk->create_test_dmabuf(1280, 720, 1, false, false, true);
+    auto cur_db = *vk->create_test_dmabuf(64, 64, 0, true, false, false);
+
+    for (uint32_t i = 0; i < 30; ++i) {
+        const bool use_fp16 = (i < 15);
+        const auto &db = use_fp16 ? fp16_db : pq10_db;
+        KmsFrame kf{};
+        kf.primary.inode_key = db.inode_key;
+        kf.primary.drm_fourcc = use_fp16 ? DRM_FORMAT_ABGR16161616F : DRM_FORMAT_XRGB2101010;
+        kf.primary.width = 1280;
+        kf.primary.height = 720;
+        kf.primary.drm_modifier = db.modifier;
+        kf.primary.has_modifier = true;
+        kf.primary.owns_fds = false;
+        kf.primary.num_planes = 1;
+        kf.primary.planes[0].fd = db.fd;
+        kf.primary.planes[0].stride = db.stride;
+        kf.primary.planes[0].size = db.stride * 720;
+
+        kf.cursor.visible = true;
+        kf.cursor.x = 60 + static_cast<int32_t>(i * 4);
+        kf.cursor.y = 60;
+        kf.cursor.width = 64;
+        kf.cursor.height = 64;
+        kf.cursor.surface.inode_key = cur_db.inode_key;
+        kf.cursor.surface.drm_fourcc = DRM_FORMAT_ARGB8888;
+        kf.cursor.surface.width = 64;
+        kf.cursor.surface.height = 64;
+        kf.cursor.surface.drm_modifier = cur_db.modifier;
+        kf.cursor.surface.has_modifier = true;
+        kf.cursor.surface.owns_fds = false;
+        kf.cursor.surface.num_planes = 1;
+        kf.cursor.surface.planes[0].fd = cur_db.fd;
+        kf.cursor.surface.planes[0].stride = cur_db.stride;
+        kf.cursor.surface.planes[0].size = cur_db.stride * 64;
+
+        auto fres = vk->process_frame(kf);
+        check(fres.has_value(), "hdr10 process_frame");
+        AVFrame *avf = *fres;
+        check(avf->color_trc == AVCOL_TRC_SMPTE2084, "hdr10 AVFrame color_trc is SMPTE2084");
+        check(enc->encode_frame(avf, static_cast<int64_t>(i)).has_value(), "hdr10 encode_frame");
+        av_frame_free(&avf);
+    }
+    check(enc->finish().has_value(), "hdr10 finish");
+    vk->destroy_test_dmabuf(fp16_db);
+    vk->destroy_test_dmabuf(pq10_db);
+    vk->destroy_test_dmabuf(cur_db);
+
+    // Inspect output MKV for HDR10 signaling, SMPTE ST 2086 + CTA-861.3 side data, and 10-bit decode
+    AVFormatContext *fmt = nullptr;
+    check(avformat_open_input(&fmt, out_path.c_str(), nullptr, nullptr) == 0, "hdr10 open mkv");
+    check(avformat_find_stream_info(fmt, nullptr) >= 0, "hdr10 find_stream_info");
+    int vidx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    check(vidx >= 0, "hdr10 find video stream");
+    AVStream *st = fmt->streams[vidx];
+    check(st->codecpar->color_trc == AVCOL_TRC_SMPTE2084, "hdr10 stream color_trc == SMPTE2084");
+    check(st->codecpar->color_primaries == AVCOL_PRI_BT2020, "hdr10 stream color_primaries == BT2020");
+    check(st->codecpar->color_space == AVCOL_SPC_BT2020_NCL, "hdr10 stream color_space == BT2020_NCL");
+    check(st->codecpar->color_range == AVCOL_RANGE_MPEG, "hdr10 stream color_range == MPEG/limited");
+
+    const AVPacketSideData *sd_mdm = av_packet_side_data_get(
+        st->codecpar->coded_side_data, st->codecpar->nb_coded_side_data,
+        AV_PKT_DATA_MASTERING_DISPLAY_METADATA);
+    check(sd_mdm != nullptr, "hdr10 MKV carries AVMasteringDisplayMetadata");
+    if (sd_mdm) {
+        const auto *mdm = reinterpret_cast<const AVMasteringDisplayMetadata *>(sd_mdm->data);
+        check(mdm->has_primaries && mdm->has_luminance, "hdr10 MDM has primaries & luminance");
+        check(std::abs(av_q2d(mdm->max_luminance) - 1000.0) < 1.0, "hdr10 MDM max_luminance == 1000 nits");
+    }
+    const AVPacketSideData *sd_cll = av_packet_side_data_get(
+        st->codecpar->coded_side_data, st->codecpar->nb_coded_side_data,
+        AV_PKT_DATA_CONTENT_LIGHT_LEVEL);
+    check(sd_cll != nullptr, "hdr10 MKV carries AVContentLightMetadata");
+    if (sd_cll) {
+        const auto *cll = reinterpret_cast<const AVContentLightMetadata *>(sd_cll->data);
+        check(cll->MaxCLL == 800 && cll->MaxFALL == 300, "hdr10 MaxCLL=800 MaxFALL=300");
+    }
+    avformat_close_input(&fmt);
+
+    verify_av1_container(out_path, 1280, 720, 30, false);
+    std::filesystem::remove(out_path);
+    auto cst = vk->stats();
+    double comp_ms = (static_cast<double>(cst.total_compute_ns) / static_cast<double>(cst.frames_processed)) / 1e6;
+    std::cout << std::format(
+        "[PASS] hdr10_pq_pipeline (FP16 scRGB + XRGB2101010 PQ + nit-mapped hwcur + ST.2086/CLL + b_depth clamp): 30 frames, compute {:.3f} ms/f\n",
+        comp_ms);
+}
+
+void test_hdr10_crtc_gamma_lut() {
+    const std::string out_path = "/tmp/vkcap_test_hdr10_crtc_lut.mkv";
+    std::filesystem::remove(out_path);
+
+    Config cfg;
+    cfg.output_path = out_path;
+    cfg.fps = 60;
+    cfg.pixfmt = PixelFormat::P010;
+    cfg.color_space = ColorSpace::Bt2020;
+    cfg.color_range = ColorRange::Limited;
+    cfg.dither = false;
+    cfg.hdr = HdrMode::Pq;
+    cfg.capture_cursor = true;
+
+    HdrMetadata meta{};
+    meta.active = true;
+    meta.eotf = 2;
+    meta.max_display_nits = 1000.0;
+    meta.min_display_nits = 0.0005;
+
+    auto vk = *VulkanCompute::create(cfg, false, {1, 0, 0, 0, 1, 0, 0, 0, 1}, {}, true);
+    check(vk->configure_output(1280, 720).has_value(), "crtc_lut configure_output");
+    auto enc = *VideoEncoder::open(cfg, 1280, 720, vk->hw_device_ref(), vk->hw_frames_ref(), false, true, &meta);
+
+    // Build a real 4096-entry KWin-style gamma 2.2 (1000 nits) -> ST.2084 PQ GAMMA_LUT!
+    auto st_lut = std::make_shared<CrtcColorState>();
+    st_lut->generation = 1;
+    st_lut->has_gamma = true;
+    st_lut->gamma_lut.size = 4096;
+    st_lut->gamma_lut.rgba.resize(4096 * 4);
+    auto pq_oetf = [](double nits) -> double {
+        double l = std::clamp(nits / 10000.0, 0.0, 1.0);
+        double lp = std::pow(l, 0.1593017578125);
+        return std::pow((0.8359375 + 18.8515625 * lp) / (1.0 + 18.6875 * lp), 78.84375);
+    };
+    for (uint32_t i = 0; i < 4096; ++i) {
+        double x = static_cast<double>(i) / 4095.0;
+        double nits = std::pow(x, 2.2) * 1000.0;
+        uint16_t pq16 = static_cast<uint16_t>(std::llround(std::clamp(pq_oetf(nits), 0.0, 1.0) * 65535.0));
+        st_lut->gamma_lut.rgba[i * 4 + 0] = pq16;
+        st_lut->gamma_lut.rgba[i * 4 + 1] = pq16;
+        st_lut->gamma_lut.rgba[i * 4 + 2] = pq16;
+        st_lut->gamma_lut.rgba[i * 4 + 3] = 0xFFFFu;
+    }
+
+    auto db = *vk->create_test_dmabuf(1280, 720, 0, false, false, true);  // XRGB2101010
+    auto cur = *vk->create_test_dmabuf(64, 64, 0, true, false, false);
+
+    // Frames 0..14: CRTC GAMMA_LUT active (KWin desktop); Frames 15..29: CRTC LUT cleared (direct-scanout Alt-Tab)
+    for (uint32_t i = 0; i < 30; ++i) {
+        KmsFrame kf{};
+        kf.primary.inode_key = db.inode_key;
+        kf.primary.drm_fourcc = DRM_FORMAT_XRGB2101010;
+        kf.primary.width = 1280;
+        kf.primary.height = 720;
+        kf.primary.drm_modifier = db.modifier;
+        kf.primary.has_modifier = true;
+        kf.primary.owns_fds = false;
+        kf.primary.num_planes = 1;
+        kf.primary.planes[0].fd = db.fd;
+        kf.primary.planes[0].stride = db.stride;
+        kf.primary.planes[0].size = db.stride * 720;
+        kf.cursor.visible = true;
+        kf.cursor.x = 100;
+        kf.cursor.y = 100;
+        kf.cursor.width = 64;
+        kf.cursor.height = 64;
+        kf.cursor.surface.inode_key = cur.inode_key;
+        kf.cursor.surface.drm_fourcc = DRM_FORMAT_ARGB8888;
+        kf.cursor.surface.width = 64;
+        kf.cursor.surface.height = 64;
+        kf.cursor.surface.drm_modifier = cur.modifier;
+        kf.cursor.surface.has_modifier = true;
+        kf.cursor.surface.owns_fds = false;
+        kf.cursor.surface.num_planes = 1;
+        kf.cursor.surface.planes[0].fd = cur.fd;
+        kf.cursor.surface.planes[0].stride = cur.stride;
+        kf.cursor.surface.planes[0].size = cur.stride * 64;
+        if (i < 15) {
+            kf.crtc_color = st_lut;
+        }
+
+        auto fres = vk->process_frame(kf);
+        check(fres.has_value(), "crtc_lut process_frame");
+        AVFrame *avf = *fres;
+        check(enc->encode_frame(avf, static_cast<int64_t>(i)).has_value(), "crtc_lut encode_frame");
+        av_frame_free(&avf);
+    }
+    check(enc->finish().has_value(), "crtc_lut finish");
+    vk->destroy_test_dmabuf(db);
+    vk->destroy_test_dmabuf(cur);
+
+    // Decode frame 5 (with CRTC GAMMA_LUT) vs frame 20 (without CRTC LUT) and verify LUT lifted midtones!
+    AVFormatContext *fmt = nullptr;
+    check(avformat_open_input(&fmt, out_path.c_str(), nullptr, nullptr) == 0, "crtc_lut open mkv");
+    check(avformat_find_stream_info(fmt, nullptr) >= 0, "crtc_lut find_stream_info");
+    int vidx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    check(vidx >= 0, "crtc_lut video stream");
+    const AVCodec *dec = avcodec_find_decoder(AV_CODEC_ID_AV1);
+    AVCodecContext *dctx = avcodec_alloc_context3(dec);
+    check(avcodec_parameters_to_context(dctx, fmt->streams[vidx]->codecpar) >= 0, "crtc_lut dec params");
+    check(avcodec_open2(dctx, dec, nullptr) == 0, "crtc_lut open dec");
+
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *frm = av_frame_alloc();
+    int decoded = 0;
+    double mean_y_lut = 0.0;
+    double mean_y_nolut = 0.0;
+    auto frame_mean_y10 = [](const AVFrame *f) -> double {
+        double sum = 0.0;
+        const int w = f->width, h = f->height;
+        for (int y = 0; y < h; y += 8) {
+            const auto *row = reinterpret_cast<const uint16_t *>(f->data[0] + y * f->linesize[0]);
+            for (int x = 0; x < w; x += 8) sum += static_cast<double>(row[x]);
+        }
+        return sum / static_cast<double>(((h + 7) / 8) * ((w + 7) / 8));
+    };
+    while (av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index == vidx) {
+            check(avcodec_send_packet(dctx, pkt) == 0, "crtc_lut send pkt");
+            while (avcodec_receive_frame(dctx, frm) == 0) {
+                if (decoded == 5) mean_y_lut = frame_mean_y10(frm);
+                if (decoded == 20) mean_y_nolut = frame_mean_y10(frm);
+                ++decoded;
+            }
+        }
+        av_packet_unref(pkt);
+    }
+    avcodec_send_packet(dctx, nullptr);
+    while (avcodec_receive_frame(dctx, frm) == 0) {
+        if (decoded == 5) mean_y_lut = frame_mean_y10(frm);
+        if (decoded == 20) mean_y_nolut = frame_mean_y10(frm);
+        ++decoded;
+    }
+    av_frame_free(&frm);
+    av_packet_free(&pkt);
+    avcodec_free_context(&dctx);
+    avformat_close_input(&fmt);
+    std::filesystem::remove(out_path);
+
+    check(decoded == 30, "crtc_lut decoded all 30 frames");
+    // gamma 2.2 (1000 nits) -> PQ significantly lifts midtones vs interpreting raw gamma 2.2 as PQ!
+    check(mean_y_lut > mean_y_nolut + 40.0, "CRTC GAMMA_LUT lifted midtones accurately into ST.2084 PQ");
+
+    auto cst = vk->stats();
+    double comp_ms = (static_cast<double>(cst.total_compute_ns) / static_cast<double>(cst.frames_processed)) / 1e6;
+    std::cout << std::format(
+        "[PASS] hdr10_crtc_gamma_lut (4096-entry gamma2.2->PQ LUT + mid-stream direct-scanout switch): "
+        "Y10_lut={:.1f} vs Y10_raw={:.1f}, compute {:.3f} ms/f\n",
+        mean_y_lut, mean_y_nolut, comp_ms);
+}
+
+void test_hdr10_crtc_fast_lut_equivalence() {
+    auto pq_oetf = [](double nits) -> double {
+        double l = std::clamp(nits / 10000.0, 0.0, 1.0);
+        double lp = std::pow(l, 0.1593017578125);
+        return std::pow((0.8359375 + 18.8515625 * lp) / (1.0 + 18.6875 * lp), 78.84375);
+    };
+
+    // Helper: download GPU Vulkan P010 AVFrame to CPU and measure max 10-bit Y/UV diff vs reference
+    auto download_p010 = [](AVFrame *hw) -> AVFrame * {
+        AVFrame *sw = av_frame_alloc();
+        check(sw != nullptr, "fast_lut alloc sw frame");
+        sw->format = AV_PIX_FMT_P010LE;
+        check(av_hwframe_transfer_data(sw, hw, 0) == 0, "fast_lut hwframe_transfer_data");
+        return sw;
+    };
+    auto max_p010_diff = [](const AVFrame *a, const AVFrame *b) -> std::pair<int, int> {
+        int max_y = 0, max_uv = 0;
+        for (int y = 0; y < a->height; ++y) {
+            const auto *ra = reinterpret_cast<const uint16_t *>(a->data[0] + y * a->linesize[0]);
+            const auto *rb = reinterpret_cast<const uint16_t *>(b->data[0] + y * b->linesize[0]);
+            for (int x = 0; x < a->width; ++x) {
+                int d = std::abs(static_cast<int>(ra[x] >> 6) - static_cast<int>(rb[x] >> 6));
+                if (d > max_y) max_y = d;
+            }
+        }
+        for (int y = 0; y < a->height / 2; ++y) {
+            const auto *ra = reinterpret_cast<const uint16_t *>(a->data[1] + y * a->linesize[1]);
+            const auto *rb = reinterpret_cast<const uint16_t *>(b->data[1] + y * b->linesize[1]);
+            for (int x = 0; x < a->width; ++x) {
+                int d = std::abs(static_cast<int>(ra[x] >> 6) - static_cast<int>(rb[x] >> 6));
+                if (d > max_uv) max_uv = d;
+            }
+        }
+        return {max_y, max_uv};
+    };
+
+    // Build realistic 4096-entry KWin mono GAMMA_LUT (gamma 2.2, 254 nits, 0.005 nit black floor)
+    auto make_mono_lut = [&](uint64_t gen, bool identity_ctm_fallback) {
+        auto st = std::make_shared<CrtcColorState>();
+        st->generation = gen;
+        st->has_gamma = true;
+        st->has_ctm = identity_ctm_fallback;  // has_ctm=true forces exact texture pipeline (src_mode=3)
+        st->gamma_lut.size = 4096;
+        st->gamma_lut.rgba.resize(4096 * 4);
+        for (uint32_t i = 0; i < 4096; ++i) {
+            double x = static_cast<double>(i) / 4095.0;
+            double nits = std::max(253.987 * std::pow(x, 2.2) - 0.005, 0.0);
+            uint16_t pq16 = static_cast<uint16_t>(std::llround(std::clamp(pq_oetf(nits), 0.0, 1.0) * 65535.0));
+            st->gamma_lut.rgba[i * 4 + 0] = pq16;
+            st->gamma_lut.rgba[i * 4 + 1] = pq16;
+            st->gamma_lut.rgba[i * 4 + 2] = pq16;
+            st->gamma_lut.rgba[i * 4 + 3] = 0xFFFFu;
+        }
+        return st;
+    };
+
+    // Build Night Light / ICC per-channel RGB DEGAMMA_LUT + GAMMA_LUT (R != G != B)
+    auto make_rgb_lut = [&](uint64_t gen, bool identity_ctm_fallback) {
+        auto st = std::make_shared<CrtcColorState>();
+        st->generation = gen;
+        st->has_degamma = true;
+        st->has_gamma = true;
+        st->has_ctm = identity_ctm_fallback;
+        st->degamma_lut.size = 1024;
+        st->degamma_lut.rgba.resize(1024 * 4);
+        st->gamma_lut.size = 4096;
+        st->gamma_lut.rgba.resize(4096 * 4);
+        for (uint32_t i = 0; i < 1024; ++i) {
+            double x = static_cast<double>(i) / 1023.0;
+            uint16_t r16 = static_cast<uint16_t>(std::llround(std::clamp(std::pow(x, 1.05), 0.0, 1.0) * 65535.0));
+            uint16_t g16 = static_cast<uint16_t>(std::llround(std::clamp(std::pow(x, 1.00), 0.0, 1.0) * 65535.0));
+            uint16_t b16 = static_cast<uint16_t>(std::llround(std::clamp(std::pow(x, 0.95), 0.0, 1.0) * 65535.0));
+            st->degamma_lut.rgba[i * 4 + 0] = r16;
+            st->degamma_lut.rgba[i * 4 + 1] = g16;
+            st->degamma_lut.rgba[i * 4 + 2] = b16;
+            st->degamma_lut.rgba[i * 4 + 3] = 0xFFFFu;
+        }
+        for (uint32_t i = 0; i < 4096; ++i) {
+            double x = static_cast<double>(i) / 4095.0;
+            double lin = std::pow(x, 2.2);
+            uint16_t r16 = static_cast<uint16_t>(std::llround(pq_oetf(lin * 380.0) * 65535.0));
+            uint16_t g16 = static_cast<uint16_t>(std::llround(pq_oetf(lin * 310.0) * 65535.0));
+            uint16_t b16 = static_cast<uint16_t>(std::llround(pq_oetf(lin * 220.0) * 65535.0));
+            st->gamma_lut.rgba[i * 4 + 0] = r16;
+            st->gamma_lut.rgba[i * 4 + 1] = g16;
+            st->gamma_lut.rgba[i * 4 + 2] = b16;
+            st->gamma_lut.rgba[i * 4 + 3] = 0xFFFFu;
+        }
+        return st;
+    };
+
+    Config cfg;
+    cfg.pixfmt = PixelFormat::P010;
+    cfg.color_space = ColorSpace::Bt2020;
+    cfg.color_range = ColorRange::Limited;
+    cfg.dither = false;
+    cfg.hdr = HdrMode::Pq;
+    cfg.capture_cursor = false;
+
+    auto vk = *VulkanCompute::create(cfg, false, {1, 0, 0, 0, 1, 0, 0, 0, 1}, {}, true);
+    check(vk->configure_output(1280, 720).has_value(), "fast_lut configure_output 720p");
+
+    auto db10 = *vk->create_test_dmabuf(1280, 720, 0, false, false, true);   // XRGB2101010
+    auto db8  = *vk->create_test_dmabuf(1280, 720, 1, false, false, false);  // ARGB8888
+
+    auto run_one = [&](const VulkanCompute::TestDmaBuf &db, uint32_t fourcc,
+                       const std::shared_ptr<CrtcColorState> &st) -> AVFrame * {
+        KmsFrame kf{};
+        kf.primary.inode_key = db.inode_key;
+        kf.primary.drm_fourcc = fourcc;
+        kf.primary.width = db.width;
+        kf.primary.height = db.height;
+        kf.primary.drm_modifier = db.modifier;
+        kf.primary.has_modifier = true;
+        kf.primary.owns_fds = false;
+        kf.primary.num_planes = 1;
+        kf.primary.planes[0].fd = db.fd;
+        kf.primary.planes[0].stride = db.stride;
+        kf.primary.planes[0].size = db.stride * db.height;
+        kf.crtc_color = st;
+        auto res = vk->process_frame(kf);
+        check(res.has_value(), "fast_lut process_frame");
+        AVFrame *sw = download_p010(*res);
+        av_frame_free(&(*res));
+        return sw;
+    };
+
+    // 1) 10-bit 1:1 Mono LDS Direct (src_mode=4) vs Exact Texture Fallback (src_mode=3)
+    AVFrame *mono_fast = run_one(db10, DRM_FORMAT_XRGB2101010, make_mono_lut(10, false));
+    AVFrame *mono_ref  = run_one(db10, DRM_FORMAT_XRGB2101010, make_mono_lut(11, true));
+    auto [d_mono_y, d_mono_uv] = max_p010_diff(mono_fast, mono_ref);
+    av_frame_free(&mono_fast);
+    av_frame_free(&mono_ref);
+    check(d_mono_y <= 1 && d_mono_uv <= 1, "CRTC fast LDS mono direct matches exact texture LUT <= 1 LSB");
+
+    // 2) 10-bit 1:1 RGB LDS Direct (src_mode=5, Night Light + DEGAMMA+GAMMA) vs Exact Texture Fallback
+    AVFrame *rgb_fast = run_one(db10, DRM_FORMAT_XRGB2101010, make_rgb_lut(12, false));
+    AVFrame *rgb_ref  = run_one(db10, DRM_FORMAT_XRGB2101010, make_rgb_lut(13, true));
+    auto [d_rgb_y, d_rgb_uv] = max_p010_diff(rgb_fast, rgb_ref);
+    av_frame_free(&rgb_fast);
+    av_frame_free(&rgb_ref);
+    check(d_rgb_y <= 1 && d_rgb_uv <= 1, "CRTC fast LDS RGB direct matches exact texture LUT <= 1 LSB");
+
+    // 3) 8-bit 1:1 Mono LDS Lerp (src_mode=6) vs Exact Texture Fallback (src_mode=3)
+    AVFrame *u8_fast = run_one(db8, DRM_FORMAT_ARGB8888, make_mono_lut(14, false));
+    AVFrame *u8_ref  = run_one(db8, DRM_FORMAT_ARGB8888, make_mono_lut(15, true));
+    auto [d_u8_y, d_u8_uv] = max_p010_diff(u8_fast, u8_ref);
+    av_frame_free(&u8_fast);
+    av_frame_free(&u8_ref);
+    check(d_u8_y <= 1 && d_u8_uv <= 1, "CRTC fast LDS mono lerp (8-bit) matches exact texture LUT <= 1 LSB");
+
+    // 4) 10-bit Downscaled Mono LDS Lerp (src_mode=6, 1280x720 -> 640x360) vs Exact Texture Fallback
+    check(vk->configure_output(640, 360).has_value(), "fast_lut configure_output 360p");
+    AVFrame *sc_fast = run_one(db10, DRM_FORMAT_XRGB2101010, make_mono_lut(16, false));
+    AVFrame *sc_ref  = run_one(db10, DRM_FORMAT_XRGB2101010, make_mono_lut(17, true));
+    auto [d_sc_y, d_sc_uv] = max_p010_diff(sc_fast, sc_ref);
+    av_frame_free(&sc_fast);
+    av_frame_free(&sc_ref);
+    check(d_sc_y <= 2 && d_sc_uv <= 2, "CRTC fast LDS mono lerp (downscale) matches exact texture LUT <= 2 LSB");
+
+    vk->destroy_test_dmabuf(db10);
+    vk->destroy_test_dmabuf(db8);
+
+    std::cout << std::format(
+        "[PASS] hdr10_crtc_fast_lut_equivalence (vs exact texture LUT): "
+        "mono10=({},{}) rgb10=({},{}) mono8=({},{}) scaled=({},{}) 10-bit LSB max diff\n",
+        d_mono_y, d_mono_uv, d_rgb_y, d_rgb_uv, d_u8_y, d_u8_uv, d_sc_y, d_sc_uv);
+}
+
 }  // namespace
 
 int main() {
     test_cli_and_privileges();
+    test_experimental_features_unit();
     test_kms_gpu_pipeline(PixelFormat::Nv12, 1920, 1080, 1920, 1080, 60, "mp4", true, true, true);
     test_kms_gpu_pipeline(PixelFormat::P010, 1920, 1080, 1920, 1080, 60, "mkv", true, false, true);
     test_kms_gpu_pipeline(PixelFormat::Nv12, 3840, 2160, 2560, 1440, 60, "webm", true);
@@ -983,6 +1830,11 @@ int main() {
     test_kms_gpu_pipeline(PixelFormat::Nv12, 3840, 2160, 3840, 2160, 180, "mkv", false);
     test_fp16_bt2020_and_bframes();
     test_instant_replay_and_crop();
+    test_sharp_chroma_and_cas();
+    test_scene_cut_forced_idr();
+    test_hdr10_pq_pipeline();
+    test_hdr10_crtc_gamma_lut();
+    test_hdr10_crtc_fast_lut_equivalence();
     std::cout << "All KMS unit and GPU integration tests passed.\n";
     return 0;
 }

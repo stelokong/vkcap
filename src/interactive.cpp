@@ -79,6 +79,25 @@ bool prompt_int(std::istream &in, std::ostream &out, std::string_view label,
     }
 }
 
+bool prompt_float(std::istream &in, std::ostream &out, std::string_view label,
+                  float def_val, float min_v, float max_v, float &out_val, int precision = 0) {
+    std::string ans;
+    const std::string prompt = (precision > 0)
+        ? std::format("{} [{:.{}f}]: ", label, def_val, precision)
+        : std::format("{} [{:.0f}]: ", label, def_val);
+    while (true) {
+        if (!prompt_line(in, out, prompt, ans)) return false;
+        if (ans.empty()) { out_val = def_val; return true; }
+        float v = 0.0f;
+        auto [p, ec] = std::from_chars(ans.data(), ans.data() + ans.size(), v);
+        if (ec == std::errc() && p == ans.data() + ans.size() && v >= min_v && v <= max_v) {
+            out_val = v;
+            return true;
+        }
+        out << std::format("   Please enter a number between {:.1f} and {:.1f}.\n", min_v, max_v);
+    }
+}
+
 template <typename T>
 bool prompt_choice(std::istream &in, std::ostream &out, std::string_view heading,
                    std::initializer_list<std::pair<std::string_view, T>> options,
@@ -155,9 +174,14 @@ bool prompt_volume_slider(std::istream &in, std::ostream &out, std::string_view 
 bool prompt_display(std::istream &in, std::ostream &out,
                     const std::vector<KmsDisplayInfo> &disps,
                     size_t &disp_idx, std::string &display_out) {
+    auto hdr_tag = [](const KmsDisplayInfo &d) -> std::string {
+        if (!d.hdr_metadata.active) return {};
+        return std::format(" [HDR10, {:.0f} nits]", d.hdr_metadata.max_display_nits);
+    };
     if (disps.size() == 1) {
-        out << std::format("Display: {} ({}x{} @ {:.1f} Hz)\n\n",
-                           disps[0].connector_name, disps[0].width, disps[0].height, disps[0].refresh_hz);
+        out << std::format("Display: {} ({}x{} @ {:.1f} Hz{})\n\n",
+                           disps[0].connector_name, disps[0].width, disps[0].height, disps[0].refresh_hz,
+                           hdr_tag(disps[0]));
         disp_idx = 0;
         display_out = disps[0].connector_name;
         return true;
@@ -165,9 +189,9 @@ bool prompt_display(std::istream &in, std::ostream &out,
     out << "Select display:\n";
     for (size_t i = 0; i < disps.size(); ++i) {
         const auto &d = disps[i];
-        out << std::format("   [{}] {:<10} {}x{} @ {:.1f} Hz{}\n",
+        out << std::format("   [{}] {:<10} {}x{} @ {:.1f} Hz{}{}\n",
                            i + 1, d.connector_name, d.width, d.height, d.refresh_hz,
-                           i == 0 ? "  (default)" : "");
+                           hdr_tag(d), i == 0 ? "  (default)" : "");
     }
     std::string ans;
     while (true) {
@@ -391,10 +415,33 @@ std::string format_equiv_cli(const Config &cfg, const char *prog_name) {
         if (cfg.color_range == ColorRange::Full) cmd += " --color-range full";
         if (cfg.pixfmt == PixelFormat::Nv12 && !cfg.dither) cmd += " --no-dither";
     }
-    if (cfg.input_gamut == InputGamut::Edid) cmd += " --input-gamut edid";
-    else if (cfg.input_gamut == InputGamut::Auto) cmd += " --input-gamut auto";
-    else if (cfg.input_gamut == InputGamut::DisplayP3) cmd += " --input-gamut p3";
-    else if (cfg.input_gamut == InputGamut::Bt2020) cmd += " --input-gamut bt2020";
+    if (cfg.hdr == HdrMode::Off) {
+        cmd += " --hdr off";
+        if (cfg.input_gamut == InputGamut::Edid) cmd += " --input-gamut edid";
+        else if (cfg.input_gamut == InputGamut::Auto) cmd += " --input-gamut auto";
+        else if (cfg.input_gamut == InputGamut::DisplayP3) cmd += " --input-gamut p3";
+        else if (cfg.input_gamut == InputGamut::Bt2020) cmd += " --input-gamut bt2020";
+    } else {
+        // --hdr auto is the default; only emit --hdr pq when explicitly forced
+        if (cfg.hdr == HdrMode::Pq) cmd += " --hdr pq";
+        if (cfg.hdr == HdrMode::Auto) {
+            if (cfg.input_gamut == InputGamut::Edid) cmd += " --input-gamut edid";
+            else if (cfg.input_gamut == InputGamut::Auto) cmd += " --input-gamut auto";
+            else if (cfg.input_gamut == InputGamut::DisplayP3) cmd += " --input-gamut p3";
+            else if (cfg.input_gamut == InputGamut::Bt2020) cmd += " --input-gamut bt2020";
+        }
+        if (std::abs(cfg.hdr_sdr_nits - 203.0f) > 0.5f) {
+            cmd += std::format(" --hdr-sdr-nits {:.0f}", cfg.hdr_sdr_nits);
+        }
+        if (std::abs(cfg.hdr_scrgb_nits - 80.0f) > 0.5f) {
+            cmd += std::format(" --hdr-scrgb-nits {:.0f}", cfg.hdr_scrgb_nits);
+        }
+    }
+    if (cfg.sharp_chroma && cfg.profile != "desktop" && cfg.profile != "master") cmd += " --sharp-chroma";
+    else if (!cfg.sharp_chroma && (cfg.profile == "desktop" || cfg.profile == "master")) cmd += " --no-sharp-chroma";
+    if (cfg.sharpen > 0.001f) cmd += std::format(" --sharpen {:.2f}", cfg.sharpen);
+    if (!cfg.scene_cut && cfg.profile != "low-latency") cmd += " --no-scene-cut";
+    else if (cfg.scene_cut && cfg.profile == "low-latency") cmd += " --scene-cut";
     if (!cfg.audio || (!cfg.capture_system_audio && !cfg.capture_mic)) {
         cmd += " --no-sound";
     } else {
@@ -491,7 +538,34 @@ std::expected<bool, std::string> run_interactive_setup(
     }
 
     if (mode == 1) {
-        // --- Quick Setup: Adaptive profile tailored to selected display & GPU ---
+        // --- Quick Setup: HDR/SDR choice + adaptive profile tailored to display & GPU ---
+        const bool gpu_has_10bit = (target.av1.supported && target.av1.supports_10bit) ||
+                                   (target.hevc.supported && target.hevc.supports_10bit);
+        bool want_hdr = false;
+        if (gpu_has_10bit) {
+            if (sel_disp.hdr_metadata.active) {
+                const std::string hp = std::format(
+                    "HDR10 is active on {} ({:.0f} nits). Record in native HDR10 (10-bit PQ BT.2020)? [Y/n]: ",
+                    sel_disp.connector_name, sel_disp.hdr_metadata.max_display_nits);
+                if (!prompt_yes_no(in, out, hp, true, want_hdr)) return false;
+            } else {
+                if (!prompt_yes_no(in, out, "Record in native HDR10 (10-bit PQ BT.2020)? [y/N]: ", false, want_hdr)) {
+                    return false;
+                }
+            }
+            if (want_hdr) {
+                cfg.hdr = sel_disp.hdr_metadata.active ? HdrMode::Auto : HdrMode::Pq;
+                out << std::format("   -> HDR10 enabled ({}, 10-bit P010, BT.2020, ST.2084 PQ, limited range)\n\n",
+                                   cfg.hdr == HdrMode::Auto ? "auto" : "pq");
+            } else {
+                // On an HDR monitor where user declined HDR, force --hdr off; on SDR keep --hdr auto
+                cfg.hdr = sel_disp.hdr_metadata.active ? HdrMode::Off : HdrMode::Auto;
+                out << '\n';
+            }
+        } else {
+            cfg.hdr = HdrMode::Off;
+        }
+
         const auto profiles = describe_profiles(target);
         out << std::format("Select recording profile (tailored for {}{}{}):\n",
                            target.display_label,
@@ -521,6 +595,39 @@ std::expected<bool, std::string> run_interactive_setup(
         if (prof_idx < profiles.size()) {
             (void)apply_profile(cfg, profiles[prof_idx].name, target);
         }
+        auto enforce_quick_hdr = [&]() {
+            if (!want_hdr) return;
+            cfg.hdr = sel_disp.hdr_metadata.active ? HdrMode::Auto : HdrMode::Pq;
+            if (!target.caps_for(cfg.codec).supports_10bit) {
+                if (target.av1.supported && target.av1.supports_10bit) cfg.codec = Codec::Av1;
+                else if (target.hevc.supported && target.hevc.supports_10bit) cfg.codec = Codec::Hevc;
+            }
+            const bool upgraded_to_p010 = (cfg.pixfmt != PixelFormat::P010);
+            cfg.pixfmt = PixelFormat::P010;
+            cfg.pixfmt_explicit = true;
+            cfg.color_space = ColorSpace::Bt2020;
+            cfg.color_range = ColorRange::Limited;
+            cfg.dither = false;
+            cfg.input_gamut = InputGamut::Srgb;
+            if (upgraded_to_p010 && (cfg.rc == RateControl::Vbr || cfg.rc == RateControl::Cbr) && cfg.bitrate > 0) {
+                // Add 10-bit P010 bitrate headroom (+15%, rounded to 1 Mbps and capped to hardware ceiling)
+                const auto &cc = target.caps_for(cfg.codec);
+                int64_t boosted = static_cast<int64_t>(std::llround((static_cast<double>(cfg.bitrate) * 1.15) / 1e6)) * 1'000'000LL;
+                if (cc.max_hw_bitrate > 0) {
+                    boosted = std::min<int64_t>(boosted, static_cast<int64_t>(cc.max_hw_bitrate));
+                }
+                cfg.bitrate = std::max<int64_t>(1'000'000LL, boosted);
+                if (cfg.rc == RateControl::Vbr && cfg.max_bitrate > 0) {
+                    int64_t max_b = static_cast<int64_t>(std::llround((static_cast<double>(cfg.max_bitrate) * 1.15) / 1e6)) * 1'000'000LL;
+                    if (cc.max_hw_bitrate > 0) {
+                        max_b = std::min<int64_t>(max_b, static_cast<int64_t>(cc.max_hw_bitrate));
+                    }
+                    cfg.max_bitrate = std::max(cfg.bitrate, max_b);
+                }
+            }
+        };
+        enforce_quick_hdr();
+
         out << "\nSession options (not set by profile):\n";
         if (!prompt_audio_section(in, out, cfg, false)) return false;
         if (!prompt_yes_no(in, out, "Capture hardware mouse cursor? [Y/n]: ", true, cfg.capture_cursor)) return false;
@@ -537,13 +644,17 @@ std::expected<bool, std::string> run_interactive_setup(
                 (re.rc == RateControl::Vbr || re.rc == RateControl::Cbr)) {
                 cfg.bitrate = re.bitrate;
                 cfg.max_bitrate = re.max_bitrate;
+                if (want_hdr) {
+                    cfg.pixfmt = re.pixfmt;  // Let enforce_quick_hdr apply 10-bit boost cleanly if needed
+                    enforce_quick_hdr();
+                }
             }
         }
     } else {
-        // --- Advanced Setup: Configure every parameter (hardware-aware defaults) ---
+        // --- Advanced Setup: Dynamic Range first, then every parameter tailored to SDR or HDR10 ---
         cfg.profile.clear();  // Custom advanced configuration (does not touch any profile)
 
-        out << "-- GPU & Video Format --\n";
+        out << "-- GPU & Dynamic Range --\n";
         int dev_idx = static_cast<int>(cfg.device_index);
         if (!prompt_int(in, out, "Vulkan GPU device index", dev_idx, 0, 16, dev_idx)) return false;
         const bool dev_changed = (static_cast<uint32_t>(dev_idx) != cfg.device_index) || (dev_idx != 0 && !cfg.device_explicit);
@@ -558,23 +669,65 @@ std::expected<bool, std::string> run_interactive_setup(
             }
         }
 
-        const Codec rec_codec = best_codec_for(target).value_or(Codec::Av1);
+        const bool gpu_has_10bit = (target.av1.supported && target.av1.supports_10bit) ||
+                                   (target.hevc.supported && target.hevc.supports_10bit);
+        if (gpu_has_10bit) {
+            if (!prompt_choice<HdrMode>(in, out, "Dynamic range (Auto / SDR / HDR10):", {
+                    {sel_disp.hdr_metadata.active
+                        ? std::format("Auto (HDR10 active on {} — {:.0f} nits, 10-bit ST.2084 PQ BT.2020)",
+                                      sel_disp.connector_name, sel_disp.hdr_metadata.max_display_nits)
+                        : "Auto (SDR on SDR displays, 10-bit HDR10 PQ when HDR is active)", HdrMode::Auto},
+                    {"SDR  (force standard dynamic range)", HdrMode::Off},
+                    {"PQ   (force native 10-bit HDR10 ST.2084 PQ BT.2020)", HdrMode::Pq},
+                }, 0, cfg.hdr)) return false;
+        } else {
+            cfg.hdr = HdrMode::Off;
+            out << "   Note: GPU lacks 10-bit P010 hardware encode; using SDR.\n";
+        }
+        const bool want_hdr = (cfg.hdr == HdrMode::Pq) ||
+                              (cfg.hdr == HdrMode::Auto && sel_disp.hdr_metadata.active);
+
+        out << "\n-- Video Format --\n";
+        Codec rec_codec = best_codec_for(target).value_or(Codec::Av1);
+        if (want_hdr && !target.caps_for(rec_codec).supports_10bit) {
+            if (target.av1.supported && target.av1.supports_10bit) rec_codec = Codec::Av1;
+            else if (target.hevc.supported && target.hevc.supports_10bit) rec_codec = Codec::Hevc;
+        }
         const size_t def_codec_idx = (rec_codec == Codec::Av1) ? 0 : (rec_codec == Codec::Hevc ? 1 : 2);
-        if (!prompt_choice<Codec>(in, out, "Video codec:", {
-                {target.av1.supported  ? "av1  (supported on this GPU)" : "av1  (not advertised by this GPU)", Codec::Av1},
-                {target.hevc.supported ? "hevc (H.265 — supported on this GPU)" : "hevc (H.265 — not advertised)", Codec::Hevc},
-                {target.h264.supported ? "h264 (AVC — supported on this GPU)" : "h264 (AVC — not advertised)", Codec::H264},
-            }, def_codec_idx, cfg.codec)) return false;
+        while (true) {
+            if (!prompt_choice<Codec>(in, out, "Video codec:", {
+                    {target.av1.supported
+                        ? (want_hdr && !target.av1.supports_10bit ? "av1  (8-bit only — incompatible with HDR10)" : "av1  (supported on this GPU)")
+                        : "av1  (not advertised by this GPU)", Codec::Av1},
+                    {target.hevc.supported
+                        ? (want_hdr && !target.hevc.supports_10bit ? "hevc (8-bit only — incompatible with HDR10)" : "hevc (H.265 — supported on this GPU)")
+                        : "hevc (H.265 — not advertised)", Codec::Hevc},
+                    {want_hdr
+                        ? "h264 (8-bit only — incompatible with HDR10)"
+                        : (target.h264.supported ? "h264 (AVC — supported on this GPU)" : "h264 (AVC — not advertised)"), Codec::H264},
+                }, def_codec_idx, cfg.codec)) return false;
+            if (want_hdr && !target.caps_for(cfg.codec).supports_10bit) {
+                out << "   HDR10 requires a 10-bit capable codec (AV1 or HEVC). Please choose another codec.\n";
+                continue;
+            }
+            break;
+        }
         cfg.codec_explicit = true;
 
         // Use per-codec hardware capabilities for all subsequent defaults and limits
         const CodecEncodeCaps &cc = target.caps_for(cfg.codec);
 
-        const bool p010_ok = cc.supports_10bit && (cfg.codec == Codec::Av1 || cfg.codec == Codec::Hevc);
-        if (!prompt_choice<PixelFormat>(in, out, "Pixel format:", {
-                {"nv12 (8-bit + static IGN dithering)", PixelFormat::Nv12},
-                {p010_ok ? "p010 (10-bit, zero banding)" : "p010 (10-bit — not advertised by this GPU/codec)", PixelFormat::P010},
-            }, 0, cfg.pixfmt)) return false;
+        if (want_hdr) {
+            cfg.pixfmt = PixelFormat::P010;
+            cfg.pixfmt_explicit = true;
+            out << "Pixel format: p010 (10-bit, automatically selected for HDR10)\n";
+        } else {
+            const bool p010_ok = cc.supports_10bit && (cfg.codec == Codec::Av1 || cfg.codec == Codec::Hevc);
+            if (!prompt_choice<PixelFormat>(in, out, "Pixel format:", {
+                    {"nv12 (8-bit + static R2 dithering)", PixelFormat::Nv12},
+                    {p010_ok ? "p010 (10-bit, zero banding)" : "p010 (10-bit — not advertised by this GPU/codec)", PixelFormat::P010},
+                }, 0, cfg.pixfmt)) return false;
+        }
 
         if (!prompt_resolution(in, out, sel_disp, cc.max_coded_width, cc.max_coded_height, cfg)) return false;
         const uint32_t eff_w = cfg.out_width > 0 ? cfg.out_width : sel_disp.width;
@@ -649,7 +802,7 @@ std::expected<bool, std::string> run_interactive_setup(
         }
 
         const int max_q = static_cast<int>(std::max<uint32_t>(1u, cc.max_quality_levels)) - 1;
-        const int def_q = std::min(1, max_q);
+        const int def_q = (max_q <= 1) ? max_q : std::max(1, (max_q + 1) / 2);
         if (!prompt_int(in, out,
                         std::format("Encoder quality level (0..{}, higher = slower)", std::max(max_q, 3)),
                         def_q, 0, std::max(max_q, 3), cfg.quality)) return false;
@@ -677,36 +830,80 @@ std::expected<bool, std::string> run_interactive_setup(
                 {"default", Content::Default},
             }, 0, cfg.content)) return false;
 
-        if (!prompt_int(in, out, "Keyframe/IDR interval in frames (0 = auto 2s GOP)", 0, 0, 100000, cfg.idr_interval)) return false;
+        if (!prompt_int(in, out, "Keyframe/IDR interval in frames (0 = auto 4s w/ scene-cut, 2s without)", 0, 0, 100000, cfg.idr_interval)) return false;
         if (!prompt_int(in, out, "GPU async encode depth (1..64, recommended = 4)", 4, 1, 64, cfg.async_depth)) return false;
-        if (!prompt_int(in, out, "Max B-frame depth (1..8, 1 = no B-frame reordering)", 1, 1, 8, cfg.b_depth)) return false;
+        const int def_b = cc.supports_b_frames ? 2 : 1;
+        if (!prompt_int(in, out, "Max B-frame depth (1..8, 2 = recommended when B-frames supported)", def_b, 1, 8, cfg.b_depth)) return false;
+        cfg.b_depth_explicit = true;
         int qsz = 4;
         if (!prompt_int(in, out, "GPU-to-encoder queue depth (1..64)", 4, 1, 64, qsz)) return false;
         cfg.queue_size = static_cast<size_t>(qsz);
 
-        out << "\n-- Color Management --\n";
-        if (!prompt_choice<InputGamut>(in, out, "Input framebuffer gamut:", {
-                {"srgb   (passthrough — no gamut correction)", InputGamut::Srgb},
-                {"edid   (opt-in: convert from display EDID primaries)", InputGamut::Edid},
-                {"auto   (opt-in: EDID wide-gamut on Wayland -> target)", InputGamut::Auto},
-                {"p3     (Display P3)", InputGamut::DisplayP3},
-                {"bt2020 (BT.2020)", InputGamut::Bt2020},
-            }, 0, cfg.input_gamut)) return false;
+        if (!prompt_yes_no(in, out, "Enable GPU scene-cut detection (adaptive IDR keyframes)? [Y/n]: ", true, cfg.scene_cut)) {
+            return false;
+        }
+        cfg.scene_cut_explicit = true;
 
-        if (!prompt_choice<ColorSpace>(in, out, "Output color space:", {
-                {"bt709  (SDR standard)", ColorSpace::Bt709},
-                {"bt2020 (wide gamut / HDR container)", ColorSpace::Bt2020},
-            }, 0, cfg.color_space)) return false;
-
-        if (!prompt_choice<ColorRange>(in, out, "Color range:", {
-                {"limited (TV / 16-235 — standard video)", ColorRange::Limited},
-                {"full    (PC / 0-255)", ColorRange::Full},
-            }, 0, cfg.color_range)) return false;
-
-        if (cfg.pixfmt == PixelFormat::Nv12) {
-            if (!prompt_yes_no(in, out, "Enable static spatial IGN dithering for 8-bit NV12? [Y/n]: ", true, cfg.dither)) {
-                return false;
+        out << "\n-- Color Management & Filtering --\n";
+        if (want_hdr) {
+            cfg.color_space = ColorSpace::Bt2020;
+            cfg.color_range = ColorRange::Limited;
+            cfg.dither = false;
+            cfg.input_gamut = InputGamut::Srgb;
+            if (sel_disp.hdr_metadata.crtc_gamma_lut_active) {
+                out << std::format(
+                    "HDR10 color: BT.2020 / ST.2084 PQ / Limited (active CRTC GAMMA_LUT, {:.0f} nits peak)\n"
+                    "   (Direct-scanout fallbacks kept at cursor=203 nits, scRGB=80 nits)\n",
+                    sel_disp.hdr_metadata.max_display_nits);
+            } else {
+                out << "HDR10 color: BT.2020 / ST.2084 PQ / Limited range (10-bit P010)\n";
+                if (cfg.capture_cursor) {
+                    if (!prompt_float(in, out, "Direct-scanout/FP16 HDR cursor SDR white in nits (10..1000)",
+                                      203.0f, 10.0f, 1000.0f, cfg.hdr_sdr_nits)) return false;
+                }
+                if (!prompt_float(in, out, "FP16 scRGB 1.0 reference luminance in nits (10..1000)",
+                                  80.0f, 10.0f, 1000.0f, cfg.hdr_scrgb_nits)) return false;
             }
+        } else {
+            if (!prompt_choice<InputGamut>(in, out, "Input framebuffer gamut:", {
+                    {"srgb   (passthrough — no gamut correction)", InputGamut::Srgb},
+                    {"edid   (opt-in: convert from display EDID primaries)", InputGamut::Edid},
+                    {"auto   (opt-in: EDID wide-gamut on Wayland -> target)", InputGamut::Auto},
+                    {"p3     (Display P3)", InputGamut::DisplayP3},
+                    {"bt2020 (BT.2020)", InputGamut::Bt2020},
+                }, 0, cfg.input_gamut)) return false;
+
+            if (!prompt_choice<ColorSpace>(in, out, "Output color space:", {
+                    {"bt709  (SDR standard)", ColorSpace::Bt709},
+                    {"bt2020 (wide gamut container)", ColorSpace::Bt2020},
+                }, 0, cfg.color_space)) return false;
+
+            if (!prompt_choice<ColorRange>(in, out, "Color range:", {
+                    {"limited (TV / 16-235 — standard video)", ColorRange::Limited},
+                    {"full    (PC / 0-255)", ColorRange::Full},
+                }, 0, cfg.color_range)) return false;
+
+            if (cfg.pixfmt == PixelFormat::Nv12) {
+                if (!prompt_yes_no(in, out, "Enable static spatial R2 dithering for 8-bit NV12? [Y/n]: ", true, cfg.dither)) {
+                    return false;
+                }
+            }
+        }
+
+        const bool def_sharp = (cfg.content == Content::Desktop);
+        if (!prompt_yes_no(in, out,
+                           def_sharp
+                               ? "Enable SharpYUV linear-light 4:2:0 chroma refinement (crisp colored text)? [Y/n]: "
+                               : "Enable SharpYUV linear-light 4:2:0 chroma refinement (crisp colored text)? [y/N]: ",
+                           def_sharp, cfg.sharp_chroma)) {
+            return false;
+        }
+        cfg.sharp_chroma_explicit = true;
+
+        if (cfg.out_width > 0 && cfg.out_height > 0 &&
+            (cfg.out_width != sel_disp.width || cfg.out_height != sel_disp.height)) {
+            if (!prompt_float(in, out, "FidelityFX CAS downscale sharpening strength (0.0..1.0, 0 = off)",
+                              0.0f, 0.0f, 1.0f, cfg.sharpen, 2)) return false;
         }
 
         out << "\n-- Audio & Volume --\n";

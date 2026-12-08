@@ -21,6 +21,7 @@ enum class Content { Default, Camera, Desktop, Rendered };
 enum class ColorRange { Limited, Full };
 enum class ColorSpace { Bt709, Bt2020 };
 enum class InputGamut { Srgb, Edid, Auto, DisplayP3, Bt2020 };
+enum class HdrMode { Off, Auto, Pq };
 enum class AudioCodec { Opus, Aac, Flac };
 
 struct Config {
@@ -70,7 +71,13 @@ struct Config {
     ColorRange color_range = ColorRange::Limited;
     ColorSpace color_space = ColorSpace::Bt709;
     InputGamut input_gamut = InputGamut::Srgb;
-    bool dither = true;       // Static spatial IGN dithering for 8-bit NV12
+    HdrMode hdr = HdrMode::Auto;        // Native HDR10 PQ capture (auto, off, pq)
+    float hdr_sdr_nits = 203.0f;        // SDR white level (nits) for HW cursor on HDR
+    float hdr_scrgb_nits = 80.0f;       // Linear FP16 scRGB 1.0 reference luminance (nits)
+    bool sharp_chroma = false;          // SharpYUV-style iterative linear-light 4:2:0 chroma refinement
+    float sharpen = 0.0f;               // FidelityFX CAS downscale sharpening strength (0.0..1.0)
+    bool scene_cut = true;              // GPU scene-cut detection + adaptive keyframes
+    bool dither = true;                 // Static spatial R2 dithering for 8-bit NV12
     size_t queue_size = 4;
     bool verbose = false;
     bool show_help = false;
@@ -85,6 +92,8 @@ struct Config {
     bool max_bitrate_explicit = false;
     bool quality_explicit = false;
     bool b_depth_explicit = false;
+    bool sharp_chroma_explicit = false;
+    bool scene_cut_explicit = false;
     bool from_saved_defaults = false;
 };
 

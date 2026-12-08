@@ -234,6 +234,8 @@ std::expected<void, std::string> apply_profile_impl(
         cfg.async_depth = 4;
         cfg.b_depth = b_rec;
         cfg.dither = (cfg.pixfmt == PixelFormat::Nv12);
+        cfg.sharp_chroma = false;
+        cfg.scene_cut = true;
         return {};
     }
     if (key == "gameplay") {
@@ -248,8 +250,10 @@ std::expected<void, std::string> apply_profile_impl(
         cfg.content = Content::Rendered;
         cfg.idr_interval = 0;
         cfg.async_depth = 4;
-        cfg.b_depth = 1;
+        cfg.b_depth = b_rec;
         cfg.dither = (cfg.pixfmt == PixelFormat::Nv12);
+        cfg.sharp_chroma = false;
+        cfg.scene_cut = true;
         return {};
     }
     if (key == "gameplay-10bit" || key == "gameplay10") {
@@ -264,8 +268,10 @@ std::expected<void, std::string> apply_profile_impl(
         cfg.content = Content::Rendered;
         cfg.idr_interval = 0;
         cfg.async_depth = 4;
-        cfg.b_depth = 1;
+        cfg.b_depth = b_rec;
         cfg.dither = (cfg.pixfmt == PixelFormat::Nv12);
+        cfg.sharp_chroma = false;
+        cfg.scene_cut = true;
         return {};
     }
     if (key == "master" || key == "archival") {
@@ -282,6 +288,8 @@ std::expected<void, std::string> apply_profile_impl(
         cfg.async_depth = 4;
         cfg.b_depth = b_rec;
         cfg.dither = (cfg.pixfmt == PixelFormat::Nv12);
+        cfg.sharp_chroma = true;
+        cfg.scene_cut = true;
         return {};
     }
     if (key == "compact" || key == "small") {
@@ -294,10 +302,12 @@ std::expected<void, std::string> apply_profile_impl(
         cfg.tune = Tune::Hq;
         cfg.usage = Usage::Record;
         cfg.content = Content::Rendered;
-        cfg.idr_interval = static_cast<int>(cfg.fps * 4u);  // 4-second GOP
+        cfg.idr_interval = static_cast<int>(cfg.fps * 4u);  // 4-second max GOP
         cfg.async_depth = 4;
         cfg.b_depth = b_rec;
         cfg.dither = (cfg.pixfmt == PixelFormat::Nv12);
+        cfg.sharp_chroma = false;
+        cfg.scene_cut = true;
         return {};
     }
     if (key == "desktop" || key == "ui") {
@@ -310,10 +320,12 @@ std::expected<void, std::string> apply_profile_impl(
         cfg.tune = Tune::Hq;
         cfg.usage = Usage::Record;
         cfg.content = Content::Desktop;
-        cfg.idr_interval = static_cast<int>(cfg.fps * 4u);  // 4-second GOP
+        cfg.idr_interval = static_cast<int>(cfg.fps * 4u);  // 4-second max GOP
         cfg.async_depth = 4;
         cfg.b_depth = b_rec;
         cfg.dither = (cfg.pixfmt == PixelFormat::Nv12);
+        cfg.sharp_chroma = true;
+        cfg.scene_cut = true;
         return {};
     }
     if (key == "low-latency" || key == "ll" || key == "light") {
@@ -330,6 +342,8 @@ std::expected<void, std::string> apply_profile_impl(
         cfg.async_depth = 2;
         cfg.b_depth = 1;
         cfg.dither = (cfg.pixfmt == PixelFormat::Nv12);
+        cfg.sharp_chroma = false;
+        cfg.scene_cut = false;
         return {};
     }
     return std::unexpected(std::format("Unknown profile '{}'. Run with --list-profiles to see available profiles.", name));
@@ -363,6 +377,8 @@ std::expected<void, std::string> adapt_config_to_target(Config &cfg, const Profi
     }
     if (!cfg.quality_explicit) cfg.quality = adapted.quality;
     if (!cfg.b_depth_explicit) cfg.b_depth = adapted.b_depth;
+    if (!cfg.sharp_chroma_explicit) cfg.sharp_chroma = adapted.sharp_chroma;
+    if (!cfg.scene_cut_explicit) cfg.scene_cut = adapted.scene_cut;
 
     if (!cfg.rc_explicit && !cfg.qp_explicit && !cfg.bitrate_explicit) {
         cfg.rc = adapted.rc;
@@ -400,6 +416,7 @@ std::vector<AdaptiveProfileInfo> describe_profiles(const ProfileTarget &target) 
         std::string extra;
         if (c.idr_interval > 0 && c.idr_interval == static_cast<int>(c.fps * 4u)) extra += " | 4s GOP";
         if (c.b_depth > 1) extra += std::format(" | B-depth {}", c.b_depth);
+        if (c.sharp_chroma) extra += " | sharp-chroma";
         if (c.content == Content::Desktop) extra += " | desktop";
         else if (c.tune == Tune::Ll) extra += std::format(" | quality {} | ll | async {}", eff_q, c.async_depth);
         else extra += std::format(" | quality {} | hq", eff_q);
@@ -589,11 +606,19 @@ Vulkan Video Encoder (hardware-adaptive; AV1 / HEVC / H.264):
       --b-depth <1..8>        Max B-frame reference depth [default: 1]
       --device <index>        Vulkan physical device index [default: 0]
 
-Color & Diagnostics:
+Color, HDR & Quality:
       --input-gamut <g>       srgb, edid, auto, p3, bt2020 [default: srgb (passthrough; opt-in correction)]
       --color-range <r>       limited (tv) or full (pc) [default: limited]
       --color-space <cs>      bt709 or bt2020 [default: bt709]
-      --no-dither             Disable static spatial IGN dithering for 8-bit NV12
+      --hdr <mode>            HDR10 PQ recording: auto (DRM HDR metadata), off, pq [default: auto]
+      --hdr-sdr-nits <nits>   SDR white luminance (nits) for HW cursor on HDR [default: 203]
+      --hdr-scrgb-nits <nits> Reference nits for FP16 scRGB 1.0 white [default: 80]
+      --sharp-chroma          Enable SharpYUV linear-light 4:2:0 chroma refinement (crisp colored text/HUD)
+      --no-sharp-chroma       Disable SharpYUV chroma refinement (override profile)
+      --sharpen <0..1>        FidelityFX CAS sharpening when scaling (e.g. 0.25) [default: 0]
+      --scene-cut             Enable GPU scene-cut detection + adaptive keyframes [default: on]
+      --no-scene-cut          Disable GPU scene-cut adaptive keyframes (fixed GOP only)
+      --no-dither             Disable static spatial R2 dithering for 8-bit NV12
       --queue-size <n>        Bounded GPU-to-encoder queue depth [default: 4]
   -v, --verbose               Print DRM/KMS plane, Vulkan, and encoder telemetry
   -h, --help                  Show this help
@@ -632,6 +657,14 @@ enum OptId {
     OPT_COLOR_RANGE,
     OPT_COLOR_SPACE,
     OPT_INPUT_GAMUT,
+    OPT_HDR,
+    OPT_HDR_SDR_NITS,
+    OPT_HDR_SCRGB_NITS,
+    OPT_SHARP_CHROMA,
+    OPT_NO_SHARP_CHROMA,
+    OPT_SHARPEN,
+    OPT_SCENE_CUT,
+    OPT_NO_SCENE_CUT,
     OPT_NO_DITHER,
     OPT_QUEUE_SIZE,
     OPT_CROP,
@@ -715,6 +748,14 @@ std::expected<Config, std::string> parse_args(int argc, char **argv, const Confi
         {"color-range",       required_argument, nullptr, OPT_COLOR_RANGE},
         {"color-space",       required_argument, nullptr, OPT_COLOR_SPACE},
         {"input-gamut",       required_argument, nullptr, OPT_INPUT_GAMUT},
+        {"hdr",               required_argument, nullptr, OPT_HDR},
+        {"hdr-sdr-nits",      required_argument, nullptr, OPT_HDR_SDR_NITS},
+        {"hdr-scrgb-nits",    required_argument, nullptr, OPT_HDR_SCRGB_NITS},
+        {"sharp-chroma",      no_argument,       nullptr, OPT_SHARP_CHROMA},
+        {"no-sharp-chroma",   no_argument,       nullptr, OPT_NO_SHARP_CHROMA},
+        {"sharpen",           required_argument, nullptr, OPT_SHARPEN},
+        {"scene-cut",         no_argument,       nullptr, OPT_SCENE_CUT},
+        {"no-scene-cut",      no_argument,       nullptr, OPT_NO_SCENE_CUT},
         {"no-dither",         no_argument,       nullptr, OPT_NO_DITHER},
         {"queue-size",        required_argument, nullptr, OPT_QUEUE_SIZE},
         {"crop",              required_argument, nullptr, OPT_CROP},
@@ -950,6 +991,61 @@ std::expected<Config, std::string> parse_args(int argc, char **argv, const Confi
                 cfg.input_gamut = *r;
                 break;
             }
+            case OPT_HDR: {
+                auto r = parse_enum<HdrMode>(optarg, {
+                    {"off", HdrMode::Off}, {"none", HdrMode::Off},
+                    {"auto", HdrMode::Auto},
+                    {"pq", HdrMode::Pq}, {"hdr10", HdrMode::Pq}, {"on", HdrMode::Pq}}, "--hdr");
+                if (!r) return std::unexpected(r.error());
+                cfg.hdr = *r;
+                break;
+            }
+            case OPT_HDR_SDR_NITS: {
+                std::string_view sv(optarg);
+                float nits = 0.0f;
+                auto [p, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), nits);
+                if (ec != std::errc() || p != sv.data() + sv.size() || nits < 40.0f || nits > 1000.0f) {
+                    return std::unexpected(std::format("Invalid --hdr-sdr-nits '{}' (expected 40..1000)", optarg));
+                }
+                cfg.hdr_sdr_nits = nits;
+                break;
+            }
+            case OPT_HDR_SCRGB_NITS: {
+                std::string_view sv(optarg);
+                float nits = 0.0f;
+                auto [p, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), nits);
+                if (ec != std::errc() || p != sv.data() + sv.size() || nits < 40.0f || nits > 1000.0f) {
+                    return std::unexpected(std::format("Invalid --hdr-scrgb-nits '{}' (expected 40..1000)", optarg));
+                }
+                cfg.hdr_scrgb_nits = nits;
+                break;
+            }
+            case OPT_SHARP_CHROMA:
+                cfg.sharp_chroma = true;
+                cfg.sharp_chroma_explicit = true;
+                break;
+            case OPT_NO_SHARP_CHROMA:
+                cfg.sharp_chroma = false;
+                cfg.sharp_chroma_explicit = true;
+                break;
+            case OPT_SHARPEN: {
+                std::string_view sv(optarg);
+                float v = 0.0f;
+                auto [p, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+                if (ec != std::errc() || p != sv.data() + sv.size() || v < 0.0f || v > 1.0f) {
+                    return std::unexpected(std::format("Invalid --sharpen '{}' (expected 0.0..1.0)", optarg));
+                }
+                cfg.sharpen = v;
+                break;
+            }
+            case OPT_SCENE_CUT:
+                cfg.scene_cut = true;
+                cfg.scene_cut_explicit = true;
+                break;
+            case OPT_NO_SCENE_CUT:
+                cfg.scene_cut = false;
+                cfg.scene_cut_explicit = true;
+                break;
             case OPT_NO_DITHER: cfg.dither = false; break;
             case OPT_QUEUE_SIZE: {
                 auto r = parse_int(optarg, 1, 64, "--queue-size");

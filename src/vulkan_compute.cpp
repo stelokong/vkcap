@@ -1,4 +1,5 @@
 #include "vulkan_compute.hpp"
+#include "color_math.hpp"
 
 #include "rgb_to_yuv_nv12_spv.hpp"
 #include "rgb_to_yuv_p010_spv.hpp"
@@ -6,7 +7,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
@@ -63,6 +66,22 @@ const DrmFormatMapping *find_drm_format(uint32_t fourcc) {
     return nullptr;
 }
 
+bool is_10bit_unorm_fourcc(uint32_t fourcc) noexcept {
+    return fourcc == DRM_FORMAT_XRGB2101010 || fourcc == DRM_FORMAT_ARGB2101010 ||
+           fourcc == DRM_FORMAT_XBGR2101010 || fourcc == DRM_FORMAT_ABGR2101010;
+}
+
+double eval_crtc_lut_channel(const CrtcColorLut &lut, uint32_t ch, double x) noexcept {
+    const uint32_t n = lut.size;
+    if (n < 2u || lut.rgba.size() < static_cast<size_t>(n) * 4u) return std::clamp(x, 0.0, 1.0);
+    const double f = std::clamp(x, 0.0, 1.0) * static_cast<double>(n - 1u);
+    const uint32_t i0 = std::min<uint32_t>(static_cast<uint32_t>(f), n - 2u);
+    const double t = f - static_cast<double>(i0);
+    const double v0 = static_cast<double>(lut.rgba[static_cast<size_t>(i0) * 4u + ch]) / 65535.0;
+    const double v1 = static_cast<double>(lut.rgba[static_cast<size_t>(i0 + 1u) * 4u + ch]) / 65535.0;
+    return v0 * (1.0 - t) + v1 * t;
+}
+
 struct PushConstants {
     float yCoeffs[4];
     float cbCoeffs[4];
@@ -108,6 +127,28 @@ struct CachedDstAlias {
     VkImageView uv_view = VK_NULL_HANDLE;
 };
 
+struct CrtcLutTex {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    uint32_t width = 0;
+};
+
+struct CrtcColorUboData {
+    float ctm0[4];          // xyz = CTM row 0, w = hasDegamma
+    float ctm1[4];          // xyz = CTM row 1, w = hasCtm
+    float ctm2[4];          // xyz = CTM row 2, w = hasGamma
+    float lutScaleBias[4];  // xy = degamma (N-1)/N, 0.5/N; zw = gamma (N-1)/N, 0.5/N
+    uint32_t lutData[2048]; // Pre-composed 1024-entry 1D LUT (mono: float bits [0..1023]; RGB: R16G16/B16 [0..2047])
+};
+static_assert(sizeof(CrtcColorUboData) == 64u + 8192u, "CrtcColorUboData must match std140 UBO layout");
+
+enum class CrtcFastLutKind : uint8_t {
+    None = 0,  // CTM active or no 1D fast table -> use exact sampler2D CRTC pipeline
+    Mono = 1,  // !has_ctm && R == G == B -> 1024 float entries in lutData[0..1023]
+    Rgb  = 2,  // !has_ctm && per-channel RGB -> 1024 packed R16G16/B16 pairs in lutData[0..2047]
+};
+
 struct CmdSlot {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -116,6 +157,11 @@ struct CmdSlot {
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     VkDescriptorSet desc_set = VK_NULL_HANDLE;
     VkQueryPool ts_pool = VK_NULL_HANDLE;
+    VkBuffer scene_dev_buf = VK_NULL_HANDLE;
+    VkDeviceMemory scene_dev_mem = VK_NULL_HANDLE;
+    VkBuffer scene_buf = VK_NULL_HANDLE;
+    VkDeviceMemory scene_mem = VK_NULL_HANDLE;
+    uint32_t *scene_ptr = nullptr;
     std::atomic<bool> in_use{false};
     std::chrono::steady_clock::time_point submit_t0{};
 };
@@ -351,7 +397,10 @@ GpuEncodeSupport probe_gpu_encode_support(uint32_t device_index,
 struct VulkanCompute::Impl {
     Config cfg;
     bool convert_gamut = false;
+    bool hdr_pq = false;
+    bool scene_detect_active = false;
     std::array<float, 9> gamut_matrix = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    std::array<float, 9> scrgb_to_bt2020_matrix = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     AVBufferRef *hw_device_ref = nullptr;
     AVBufferRef *hw_frames_ref = nullptr;
     AVVulkanDeviceContext *vkctx = nullptr;
@@ -414,6 +463,8 @@ struct VulkanCompute::Impl {
     PFN_vkCmdPushConstants pfn_cmd_push = nullptr;
     PFN_vkCmdDispatch pfn_cmd_dispatch = nullptr;
     PFN_vkCmdCopyBufferToImage pfn_cmd_copy_buf_to_img = nullptr;
+    PFN_vkCmdCopyBuffer pfn_cmd_copy_buf = nullptr;
+    PFN_vkCmdFillBuffer pfn_cmd_fill_buf = nullptr;
     PFN_vkCreateFence pfn_create_fence = nullptr;
     PFN_vkDestroyFence pfn_destroy_fence = nullptr;
     PFN_vkWaitForFences pfn_wait_fences = nullptr;
@@ -449,11 +500,24 @@ struct VulkanCompute::Impl {
     VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
     VkShaderModule shader_mod = VK_NULL_HANDLE;
     VkPipelineCache pipe_cache = VK_NULL_HANDLE;
-    // Specialized pipelines: [exact1To1 ? 1 : 0][hasCursor ? 1 : 0][srcLinear ? 1 : 0]
-    VkPipeline pipes[2][2][2]{};
+    // Specialized pipelines: [exact1To1 ? 1 : 0][hasCursor ? 1 : 0][srcMode]:
+    //   0 = SDR, 1 = Linear/scRGB, 2 = PQ passthrough,
+    //   3 = CRTC full texture fallback, 4 = CRTC LDS mono direct,
+    //   5 = CRTC LDS RGB direct, 6 = CRTC LDS mono lerp
+    static constexpr uint32_t kNumSrcModes = 7u;
+    VkPipeline pipes[2][2][kNumSrcModes]{};
 
     // 1x1 transparent dummy cursor image so binding 1 is always valid
     CachedSrcImage dummy_cursor{};
+
+    // Dynamic DRM CRTC DEGAMMA_LUT / CTM / GAMMA_LUT GPU resources (bindings 5, 6, 7)
+    CrtcLutTex crtc_degamma_tex{};
+    CrtcLutTex crtc_gamma_tex{};
+    VkBuffer crtc_ubo_buf = VK_NULL_HANDLE;
+    VkDeviceMemory crtc_ubo_mem = VK_NULL_HANDLE;
+    CrtcColorUboData *crtc_ubo_ptr = nullptr;
+    uint64_t uploaded_crtc_gen = 0;
+    CrtcFastLutKind crtc_fast_lut_kind = CrtcFastLutKind::None;
 
     static constexpr size_t kMaxCachedSurfaces = 12;
     static constexpr uint64_t kStaleSurfaceFrames = 180;
@@ -522,6 +586,236 @@ struct VulkanCompute::Impl {
         dst_alias_cache.clear();
     }
 
+    void destroy_lut_tex(CrtcLutTex &t) {
+        if (t.view) pfn_destroy_img_view(compute_dev, t.view, nullptr);
+        if (t.image) pfn_destroy_image(compute_dev, t.image, nullptr);
+        if (t.mem) pfn_free_mem(compute_dev, t.mem, nullptr);
+        t = {};
+    }
+
+    std::expected<void, std::string> upload_lut_tex(CmdSlot &sl, CrtcLutTex &tex,
+                                                    const uint16_t *rgba, uint32_t width) {
+        if (width < 2u || !rgba) return {};
+        if (tex.width != width || tex.image == VK_NULL_HANDLE) {
+            destroy_lut_tex(tex);
+            VkImageCreateInfo ici{};
+            ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ici.imageType = VK_IMAGE_TYPE_2D;
+            ici.format = VK_FORMAT_R16G16B16A16_UNORM;
+            ici.extent = {width, 1, 1};
+            ici.mipLevels = 1;
+            ici.arrayLayers = 1;
+            ici.samples = VK_SAMPLE_COUNT_1_BIT;
+            ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            if (pfn_create_image(compute_dev, &ici, nullptr, &tex.image) != VK_SUCCESS) {
+                return std::unexpected("Failed to create CRTC LUT texture");
+            }
+            VkImageMemoryRequirementsInfo2 rinfo{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, nullptr, tex.image};
+            VkMemoryRequirements2 mreq{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, nullptr, {}};
+            pfn_get_img_mem_req2(compute_dev, &rinfo, &mreq);
+            int midx = find_memory_type(mreq.memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (midx < 0) midx = find_memory_type(mreq.memoryRequirements.memoryTypeBits, 0);
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mreq.memoryRequirements.size, static_cast<uint32_t>(midx)};
+            if (pfn_alloc_mem(compute_dev, &mai, nullptr, &tex.mem) != VK_SUCCESS) {
+                destroy_lut_tex(tex);
+                return std::unexpected("Failed to allocate CRTC LUT memory");
+            }
+            VkBindImageMemoryInfo bimi{VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, nullptr, tex.image, tex.mem, 0};
+            if (pfn_bind_image_mem2(compute_dev, 1, &bimi) != VK_SUCCESS) {
+                destroy_lut_tex(tex);
+                return std::unexpected("Failed to bind CRTC LUT memory");
+            }
+            VkImageViewCreateInfo ivci{};
+            ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            ivci.image = tex.image;
+            ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            ivci.format = VK_FORMAT_R16G16B16A16_UNORM;
+            ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (pfn_create_img_view(compute_dev, &ivci, nullptr, &tex.view) != VK_SUCCESS) {
+                destroy_lut_tex(tex);
+                return std::unexpected("Failed to create CRTC LUT image view");
+            }
+            tex.width = width;
+        }
+
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(width) * 4u * sizeof(uint16_t);
+        VkBuffer st_buf = VK_NULL_HANDLE;
+        VkDeviceMemory st_mem = VK_NULL_HANDLE;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bytes,
+                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+        if (pfn_create_buf(compute_dev, &bci, nullptr, &st_buf) != VK_SUCCESS) {
+            return std::unexpected("Failed to create CRTC LUT staging buffer");
+        }
+        VkMemoryRequirements sreq{};
+        pfn_get_buf_mem_req(compute_dev, st_buf, &sreq);
+        int smidx = find_memory_type(sreq.memoryTypeBits,
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VkMemoryAllocateInfo smai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, sreq.size, static_cast<uint32_t>(smidx)};
+        void *mapped = nullptr;
+        if (pfn_alloc_mem(compute_dev, &smai, nullptr, &st_mem) != VK_SUCCESS ||
+            pfn_bind_buf_mem(compute_dev, st_buf, st_mem, 0) != VK_SUCCESS ||
+            pfn_map_mem(compute_dev, st_mem, 0, bytes, 0, &mapped) != VK_SUCCESS) {
+            if (st_buf) pfn_destroy_buf(compute_dev, st_buf, nullptr);
+            if (st_mem) pfn_free_mem(compute_dev, st_mem, nullptr);
+            return std::unexpected("Failed to map CRTC LUT staging buffer");
+        }
+        std::memcpy(mapped, rgba, static_cast<size_t>(bytes));
+        pfn_unmap_mem(compute_dev, st_mem);
+
+        pfn_reset_cp(compute_dev, sl.pool, 0);
+        pfn_reset_fences(compute_dev, 1, &sl.fence);
+        VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                      VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        pfn_begin_cb(sl.cmd, &cbbi);
+
+        VkImageMemoryBarrier2 b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr,
+                                 VK_PIPELINE_STAGE_2_NONE, 0,
+                                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                                 tex.image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        VkDependencyInfo d1{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, 1, &b1};
+        pfn_cmd_barrier2(sl.cmd, &d1);
+
+        VkBufferImageCopy reg{};
+        reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.imageExtent = {width, 1, 1};
+        pfn_cmd_copy_buf_to_img(sl.cmd, st_buf, tex.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+
+        VkImageMemoryBarrier2 b2{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr,
+                                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                                 tex.image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        VkDependencyInfo d2{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, 1, &b2};
+        pfn_cmd_barrier2(sl.cmd, &d2);
+        pfn_end_cb(sl.cmd);
+
+        VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, sl.cmd, 0};
+        VkSubmitInfo2 si2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbsi, 0, nullptr};
+        pfn_queue_submit2(compute_queue, 1, &si2, sl.fence);
+        pfn_wait_fences(compute_dev, 1, &sl.fence, VK_TRUE, UINT64_MAX);
+
+        pfn_destroy_buf(compute_dev, st_buf, nullptr);
+        pfn_free_mem(compute_dev, st_mem, nullptr);
+        return {};
+    }
+
+    std::expected<void, std::string> init_crtc_color_resources() {
+        constexpr std::array<uint16_t, 8> kIdentLut = {
+            0x0000u, 0x0000u, 0x0000u, 0xFFFFu,
+            0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu,
+        };
+        if (auto r = upload_lut_tex(slots[0], crtc_degamma_tex, kIdentLut.data(), 2u); !r) return r;
+        if (auto r = upload_lut_tex(slots[0], crtc_gamma_tex, kIdentLut.data(), 2u); !r) return r;
+
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, sizeof(CrtcColorUboData),
+                               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+        if (pfn_create_buf(compute_dev, &bci, nullptr, &crtc_ubo_buf) != VK_SUCCESS) {
+            return std::unexpected("Failed to create CRTC color UBO");
+        }
+        VkMemoryRequirements mreq{};
+        pfn_get_buf_mem_req(compute_dev, crtc_ubo_buf, &mreq);
+        int midx = find_memory_type(mreq.memoryTypeBits,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mreq.size, static_cast<uint32_t>(midx)};
+        if (pfn_alloc_mem(compute_dev, &mai, nullptr, &crtc_ubo_mem) != VK_SUCCESS ||
+            pfn_bind_buf_mem(compute_dev, crtc_ubo_buf, crtc_ubo_mem, 0) != VK_SUCCESS) {
+            return std::unexpected("Failed to allocate/bind CRTC color UBO");
+        }
+        void *mapped = nullptr;
+        if (pfn_map_mem(compute_dev, crtc_ubo_mem, 0, sizeof(CrtcColorUboData), 0, &mapped) != VK_SUCCESS) {
+            return std::unexpected("Failed to map CRTC color UBO");
+        }
+        crtc_ubo_ptr = static_cast<CrtcColorUboData *>(mapped);
+        std::memset(crtc_ubo_ptr, 0, sizeof(CrtcColorUboData));
+        crtc_ubo_ptr->ctm0[0] = 1.0f;
+        crtc_ubo_ptr->ctm1[1] = 1.0f;
+        crtc_ubo_ptr->ctm2[2] = 1.0f;
+        crtc_ubo_ptr->lutScaleBias[0] = 0.5f; crtc_ubo_ptr->lutScaleBias[1] = 0.25f;
+        crtc_ubo_ptr->lutScaleBias[2] = 0.5f; crtc_ubo_ptr->lutScaleBias[3] = 0.25f;
+        return {};
+    }
+
+    std::expected<void, std::string> sync_crtc_color(CmdSlot &sl, const CrtcColorState &st) {
+        if (st.generation == uploaded_crtc_gen) return {};
+        // Ensure no older async slot is still sampling the previous LUT image before replacing it
+        pfn_device_wait_idle(compute_dev);
+        if (st.has_degamma && st.degamma_lut.active()) {
+            if (auto r = upload_lut_tex(sl, crtc_degamma_tex, st.degamma_lut.rgba.data(), st.degamma_lut.size); !r) {
+                return r;
+            }
+        }
+        if (st.has_gamma && st.gamma_lut.active()) {
+            if (auto r = upload_lut_tex(sl, crtc_gamma_tex, st.gamma_lut.rgba.data(), st.gamma_lut.size); !r) {
+                return r;
+            }
+        }
+        crtc_fast_lut_kind = CrtcFastLutKind::None;
+        if (crtc_ubo_ptr) {
+            const float dn = static_cast<float>(std::max<uint32_t>(2u, crtc_degamma_tex.width));
+            const float gn = static_cast<float>(std::max<uint32_t>(2u, crtc_gamma_tex.width));
+            crtc_ubo_ptr->ctm0[0] = st.ctm[0]; crtc_ubo_ptr->ctm0[1] = st.ctm[1]; crtc_ubo_ptr->ctm0[2] = st.ctm[2];
+            crtc_ubo_ptr->ctm0[3] = st.has_degamma ? 1.0f : 0.0f;
+            crtc_ubo_ptr->ctm1[0] = st.ctm[3]; crtc_ubo_ptr->ctm1[1] = st.ctm[4]; crtc_ubo_ptr->ctm1[2] = st.ctm[5];
+            crtc_ubo_ptr->ctm1[3] = st.has_ctm ? 1.0f : 0.0f;
+            crtc_ubo_ptr->ctm2[0] = st.ctm[6]; crtc_ubo_ptr->ctm2[1] = st.ctm[7]; crtc_ubo_ptr->ctm2[2] = st.ctm[8];
+            crtc_ubo_ptr->ctm2[3] = st.has_gamma ? 1.0f : 0.0f;
+            crtc_ubo_ptr->lutScaleBias[0] = (dn - 1.0f) / dn;
+            crtc_ubo_ptr->lutScaleBias[1] = 0.5f / dn;
+            crtc_ubo_ptr->lutScaleBias[2] = (gn - 1.0f) / gn;
+            crtc_ubo_ptr->lutScaleBias[3] = 0.5f / gn;
+
+            // When 3x3 CTM is inactive, DEGAMMA_LUT -> GAMMA_LUT is a pure 1D per-channel curve.
+            // Pre-compose it at all 1024 10-bit code points into the 8 KB UBO so the shader can
+            // load it into workgroup LDS with zero TMU sampler ops (bit-exact for 10-bit 1:1).
+            if (!st.has_ctm && (st.has_degamma || st.has_gamma)) {
+                std::array<float, 1024> r_vals{}, g_vals{}, b_vals{};
+                bool is_mono = true;
+                for (uint32_t k = 0; k < 1024u; ++k) {
+                    const double x = static_cast<double>(k) / 1023.0;
+                    double r = x, g = x, b = x;
+                    if (st.has_degamma && st.degamma_lut.active()) {
+                        r = eval_crtc_lut_channel(st.degamma_lut, 0u, r);
+                        g = eval_crtc_lut_channel(st.degamma_lut, 1u, g);
+                        b = eval_crtc_lut_channel(st.degamma_lut, 2u, b);
+                    }
+                    if (st.has_gamma && st.gamma_lut.active()) {
+                        r = eval_crtc_lut_channel(st.gamma_lut, 0u, r);
+                        g = eval_crtc_lut_channel(st.gamma_lut, 1u, g);
+                        b = eval_crtc_lut_channel(st.gamma_lut, 2u, b);
+                    }
+                    r_vals[k] = static_cast<float>(std::clamp(r, 0.0, 1.0));
+                    g_vals[k] = static_cast<float>(std::clamp(g, 0.0, 1.0));
+                    b_vals[k] = static_cast<float>(std::clamp(b, 0.0, 1.0));
+                    if (std::abs(r_vals[k] - g_vals[k]) > 1e-6f || std::abs(r_vals[k] - b_vals[k]) > 1e-6f) {
+                        is_mono = false;
+                    }
+                }
+                if (is_mono) {
+                    for (uint32_t k = 0; k < 1024u; ++k) {
+                        crtc_ubo_ptr->lutData[k] = std::bit_cast<uint32_t>(r_vals[k]);
+                    }
+                    crtc_fast_lut_kind = CrtcFastLutKind::Mono;
+                } else {
+                    for (uint32_t k = 0; k < 1024u; ++k) {
+                        const uint32_t r16 = static_cast<uint32_t>(std::clamp<long long>(std::llround(r_vals[k] * 65535.0), 0, 65535));
+                        const uint32_t g16 = static_cast<uint32_t>(std::clamp<long long>(std::llround(g_vals[k] * 65535.0), 0, 65535));
+                        const uint32_t b16 = static_cast<uint32_t>(std::clamp<long long>(std::llround(b_vals[k] * 65535.0), 0, 65535));
+                        crtc_ubo_ptr->lutData[k * 2u + 0u] = r16 | (g16 << 16u);
+                        crtc_ubo_ptr->lutData[k * 2u + 1u] = b16;
+                    }
+                    crtc_fast_lut_kind = CrtcFastLutKind::Rgb;
+                }
+            }
+        }
+        uploaded_crtc_gen = st.generation;
+        return {};
+    }
+
     ~Impl() {
         for (auto *&f : probe_shells) {
             if (f) av_frame_free(&f);
@@ -533,8 +827,24 @@ struct VulkanCompute::Impl {
         }
         clear_caches();
         destroy_src_image(dummy_cursor);
+        destroy_lut_tex(crtc_degamma_tex);
+        destroy_lut_tex(crtc_gamma_tex);
+        if (crtc_ubo_ptr && crtc_ubo_mem) {
+            pfn_unmap_mem(compute_dev, crtc_ubo_mem);
+            crtc_ubo_ptr = nullptr;
+        }
+        if (crtc_ubo_buf) pfn_destroy_buf(compute_dev, crtc_ubo_buf, nullptr);
+        if (crtc_ubo_mem) pfn_free_mem(compute_dev, crtc_ubo_mem, nullptr);
 
         for (auto &sl : slots) {
+            if (sl.scene_ptr && sl.scene_mem) {
+                pfn_unmap_mem(compute_dev, sl.scene_mem);
+                sl.scene_ptr = nullptr;
+            }
+            if (sl.scene_dev_buf) pfn_destroy_buf(compute_dev, sl.scene_dev_buf, nullptr);
+            if (sl.scene_dev_mem) pfn_free_mem(compute_dev, sl.scene_dev_mem, nullptr);
+            if (sl.scene_buf) pfn_destroy_buf(compute_dev, sl.scene_buf, nullptr);
+            if (sl.scene_mem) pfn_free_mem(compute_dev, sl.scene_mem, nullptr);
             if (sl.ts_pool && pfn_destroy_query_pool) pfn_destroy_query_pool(compute_dev, sl.ts_pool, nullptr);
             if (sl.ext_wait_sem) pfn_destroy_sem(compute_dev, sl.ext_wait_sem, nullptr);
             if (sl.fence) pfn_destroy_fence(compute_dev, sl.fence, nullptr);
@@ -543,7 +853,7 @@ struct VulkanCompute::Impl {
         }
         for (int i = 0; i < 2; ++i) {
             for (int j = 0; j < 2; ++j) {
-                for (int k = 0; k < 2; ++k) {
+                for (uint32_t k = 0; k < kNumSrcModes; ++k) {
                     if (pipes[i][j][k]) pfn_destroy_pipe(compute_dev, pipes[i][j][k], nullptr);
                 }
             }
@@ -646,6 +956,7 @@ struct VulkanCompute::Impl {
             if ((sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) == 0) {
                 return std::unexpected("GPU does not support Vulkan subgroupShuffleUp (VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT)");
             }
+            scene_detect_active = cfg.scene_cut;
         }
 
         pfn_ff_get_mem_fd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(pfn_get_dev_proc(vkctx->act_dev, "vkGetMemoryFdKHR"));
@@ -808,6 +1119,8 @@ struct VulkanCompute::Impl {
         pfn_cmd_push = load_dev<PFN_vkCmdPushConstants>("vkCmdPushConstants");
         pfn_cmd_dispatch = load_dev<PFN_vkCmdDispatch>("vkCmdDispatch");
         pfn_cmd_copy_buf_to_img = load_dev<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage");
+        pfn_cmd_copy_buf = load_dev<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
+        pfn_cmd_fill_buf = load_dev<PFN_vkCmdFillBuffer>("vkCmdFillBuffer");
         pfn_create_fence = load_dev<PFN_vkCreateFence>("vkCreateFence");
         pfn_destroy_fence = load_dev<PFN_vkDestroyFence>("vkDestroyFence");
         pfn_wait_fences = load_dev<PFN_vkWaitForFences>("vkWaitForFences");
@@ -861,12 +1174,16 @@ struct VulkanCompute::Impl {
             return std::unexpected("Failed to create Vulkan sampler");
         }
 
-        // Bindings: 0 = uSrc, 1 = uCursor, 2 = uDstY, 3 = uDstUV
-        std::array<VkDescriptorSetLayoutBinding, 4> bindings{};
+        // Bindings: 0=uSrc, 1=uCursor, 2=uDstY, 3=uDstUV, 4=uScene, 5=uCrtcDegamma, 6=uCrtcGamma, 7=uCrtc
+        std::array<VkDescriptorSetLayoutBinding, 8> bindings{};
         bindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         bindings[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         bindings[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         bindings[3] = {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bindings[4] = {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bindings[5] = {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bindings[6] = {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bindings[7] = {7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
 
         VkDescriptorSetLayoutCreateInfo dslci{};
         dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -906,22 +1223,36 @@ struct VulkanCompute::Impl {
         dst_alias_cache.reserve(32);
 
         // Pre-compile both 1:1 and scaled pipeline variants upfront (sharing pipe_cache) so
-        // frame 0 AND mid-recording fullscreen resolution changes have zero compile stalls.
-        const bool likely_1to1_linear = convert_gamut;
-        auto precompile = [&](bool exact_1to1, bool src_lin) -> std::expected<void, std::string> {
-            if (auto p = get_or_create_pipeline(exact_1to1, false, src_lin); !p) {
+        // frame 0 AND mid-recording fullscreen/HDR direct-scanout transitions have zero compile stalls.
+        auto precompile = [&](bool exact_1to1, uint32_t src_mode) -> std::expected<void, std::string> {
+            if (auto p = get_or_create_pipeline(exact_1to1, false, src_mode); !p) {
                 return std::unexpected(p.error());
             }
             if (cfg.capture_cursor) {
-                if (auto p = get_or_create_pipeline(exact_1to1, true, src_lin); !p) {
+                if (auto p = get_or_create_pipeline(exact_1to1, true, src_mode); !p) {
                     return std::unexpected(p.error());
                 }
             }
             return {};
         };
-        if (auto r = precompile(true, likely_1to1_linear); !r) return r;
-        if (auto r = precompile(false, true); !r) return r;
-        if (auto r = precompile(false, false); !r) return r;
+        if (hdr_pq) {
+            if (auto r = precompile(true, 1u); !r) return r;   // FP16 scRGB -> HDR10 PQ
+            if (auto r = precompile(true, 2u); !r) return r;   // 10-bit PQ passthrough
+            if (auto r = precompile(true, 3u); !r) return r;   // CRTC full texture fallback -> HDR10 PQ
+            if (auto r = precompile(true, 4u); !r) return r;   // CRTC fast LDS mono direct -> HDR10 PQ
+            if (auto r = precompile(true, 5u); !r) return r;   // CRTC fast LDS RGB direct -> HDR10 PQ
+            if (auto r = precompile(false, 1u); !r) return r;  // Scaled FP16 scRGB -> HDR10 PQ
+            if (auto r = precompile(false, 2u); !r) return r;  // Scaled 10-bit PQ
+            if (auto r = precompile(false, 3u); !r) return r;  // Scaled CRTC full texture fallback -> HDR10 PQ
+            if (cfg.sharpen <= 0.001f) {
+                if (auto r = precompile(false, 6u); !r) return r;  // Scaled CRTC fast LDS mono lerp -> HDR10 PQ
+            }
+        } else {
+            const uint32_t likely_1to1_mode = convert_gamut ? 1u : 0u;
+            if (auto r = precompile(true, likely_1to1_mode); !r) return r;
+            if (auto r = precompile(false, 1u); !r) return r;
+            if (auto r = precompile(false, 0u); !r) return r;
+        }
 
         const size_t num_slots = std::max<size_t>(cfg.queue_size + 3, 6);
         slots.clear();
@@ -945,6 +1276,54 @@ struct VulkanCompute::Impl {
             if (pfn_create_sem(compute_dev, &semci, nullptr, &sl.ext_wait_sem) != VK_SUCCESS) {
                 return std::unexpected("Failed to create external wait semaphore");
             }
+            // Tiny 1024-byte DEVICE_LOCAL (L2-cached VRAM) scene-cut stats buffer (binding 4)
+            // + matching HOST_COHERENT readback buffer (populated via 1 KB vkCmdCopyBuffer)
+            {
+                constexpr VkDeviceSize kSceneBytes = SceneStats::kU32Count * sizeof(uint32_t);
+                VkBufferCreateInfo dbci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, kSceneBytes,
+                                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                        VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+                if (pfn_create_buf(compute_dev, &dbci, nullptr, &sl.scene_dev_buf) != VK_SUCCESS) {
+                    return std::unexpected("Failed to create DEVICE_LOCAL scene-cut stats buffer");
+                }
+                VkMemoryRequirements dmreq{};
+                pfn_get_buf_mem_req(compute_dev, sl.scene_dev_buf, &dmreq);
+                int dmidx = find_memory_type(dmreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                if (dmidx < 0) dmidx = find_memory_type(dmreq.memoryTypeBits, 0);
+                VkMemoryAllocateInfo dmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, dmreq.size, static_cast<uint32_t>(dmidx)};
+                if (pfn_alloc_mem(compute_dev, &dmai, nullptr, &sl.scene_dev_mem) != VK_SUCCESS ||
+                    pfn_bind_buf_mem(compute_dev, sl.scene_dev_buf, sl.scene_dev_mem, 0) != VK_SUCCESS) {
+                    return std::unexpected("Failed to allocate/bind DEVICE_LOCAL scene-cut stats memory");
+                }
+
+                VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, kSceneBytes,
+                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                       VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+                if (pfn_create_buf(compute_dev, &bci, nullptr, &sl.scene_buf) != VK_SUCCESS) {
+                    return std::unexpected("Failed to create host scene-cut readback buffer");
+                }
+                VkMemoryRequirements mreq{};
+                pfn_get_buf_mem_req(compute_dev, sl.scene_buf, &mreq);
+                int midx = find_memory_type(mreq.memoryTypeBits,
+                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                if (midx < 0) {
+                    return std::unexpected("No host-coherent memory type for scene-cut stats buffer");
+                }
+                VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mreq.size, static_cast<uint32_t>(midx)};
+                if (pfn_alloc_mem(compute_dev, &mai, nullptr, &sl.scene_mem) != VK_SUCCESS) {
+                    return std::unexpected("Failed to allocate scene-cut stats memory");
+                }
+                if (pfn_bind_buf_mem(compute_dev, sl.scene_buf, sl.scene_mem, 0) != VK_SUCCESS) {
+                    return std::unexpected("Failed to bind scene-cut stats memory");
+                }
+                void *mapped = nullptr;
+                if (pfn_map_mem(compute_dev, sl.scene_mem, 0, kSceneBytes, 0, &mapped) == VK_SUCCESS) {
+                    sl.scene_ptr = static_cast<uint32_t *>(mapped);
+                    std::memset(sl.scene_ptr, 0, kSceneBytes);
+                } else {
+                    scene_detect_active = false;
+                }
+            }
             if (use_gpu_timestamps) {
                 VkQueryPoolCreateInfo qpci{};
                 qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
@@ -956,9 +1335,11 @@ struct VulkanCompute::Impl {
                 }
             }
             if (!use_push_descriptors) {
-                std::array<VkDescriptorPoolSize, 2> psizes = {{
-                    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
+                std::array<VkDescriptorPoolSize, 4> psizes = {{
+                    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4},
                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2},
+                    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
+                    {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
                 }};
                 VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr,
                                                 0, 1, static_cast<uint32_t>(psizes.size()), psizes.data()};
@@ -973,11 +1354,13 @@ struct VulkanCompute::Impl {
             }
         }
 
-        return init_dummy_cursor();
+        if (auto r = init_dummy_cursor(); !r) return r;
+        return init_crtc_color_resources();
     }
 
-    std::expected<VkPipeline, std::string> get_or_create_pipeline(bool exact_1to1, bool has_cursor, bool src_linear) {
-        VkPipeline &slot = pipes[exact_1to1 ? 1 : 0][has_cursor ? 1 : 0][src_linear ? 1 : 0];
+    std::expected<VkPipeline, std::string> get_or_create_pipeline(bool exact_1to1, bool has_cursor, uint32_t src_mode) {
+        if (src_mode >= kNumSrcModes) src_mode = 0u;
+        VkPipeline &slot = pipes[exact_1to1 ? 1 : 0][has_cursor ? 1 : 0][src_mode];
         if (slot != VK_NULL_HANDLE) return slot;
 
         struct SpecData {
@@ -988,33 +1371,67 @@ struct VulkanCompute::Impl {
             float gm[9];
             VkBool32 srcLinear;
             VkBool32 dstBt2020Trc;
+            VkBool32 sharpChroma;
+            VkBool32 enableSharpen;
+            VkBool32 sceneDetect;
+            VkBool32 dstPq;
+            VkBool32 srcPq;
+            float hdrSdrNits;
+            float hdrScrgbNits;
+            float sharpenStrength;
+            uint32_t crtcLutMode;
         };
-        constexpr std::array<VkSpecializationMapEntry, 15> spec_entries = {{
-            {0,  offsetof(SpecData, exact1To1),    sizeof(VkBool32)},
-            {1,  offsetof(SpecData, hasCursor),    sizeof(VkBool32)},
-            {2,  offsetof(SpecData, enableDither), sizeof(VkBool32)},
-            {3,  offsetof(SpecData, convertGamut), sizeof(VkBool32)},
-            {4,  offsetof(SpecData, gm[0]),        sizeof(float)},
-            {5,  offsetof(SpecData, gm[1]),        sizeof(float)},
-            {6,  offsetof(SpecData, gm[2]),        sizeof(float)},
-            {7,  offsetof(SpecData, gm[3]),        sizeof(float)},
-            {8,  offsetof(SpecData, gm[4]),        sizeof(float)},
-            {9,  offsetof(SpecData, gm[5]),        sizeof(float)},
-            {10, offsetof(SpecData, gm[6]),        sizeof(float)},
-            {11, offsetof(SpecData, gm[7]),        sizeof(float)},
-            {12, offsetof(SpecData, gm[8]),        sizeof(float)},
-            {13, offsetof(SpecData, srcLinear),    sizeof(VkBool32)},
-            {14, offsetof(SpecData, dstBt2020Trc), sizeof(VkBool32)},
+        constexpr std::array<VkSpecializationMapEntry, 24> spec_entries = {{
+            {0,  offsetof(SpecData, exact1To1),       sizeof(VkBool32)},
+            {1,  offsetof(SpecData, hasCursor),       sizeof(VkBool32)},
+            {2,  offsetof(SpecData, enableDither),    sizeof(VkBool32)},
+            {3,  offsetof(SpecData, convertGamut),    sizeof(VkBool32)},
+            {4,  offsetof(SpecData, gm[0]),           sizeof(float)},
+            {5,  offsetof(SpecData, gm[1]),           sizeof(float)},
+            {6,  offsetof(SpecData, gm[2]),           sizeof(float)},
+            {7,  offsetof(SpecData, gm[3]),           sizeof(float)},
+            {8,  offsetof(SpecData, gm[4]),           sizeof(float)},
+            {9,  offsetof(SpecData, gm[5]),           sizeof(float)},
+            {10, offsetof(SpecData, gm[6]),           sizeof(float)},
+            {11, offsetof(SpecData, gm[7]),           sizeof(float)},
+            {12, offsetof(SpecData, gm[8]),           sizeof(float)},
+            {13, offsetof(SpecData, srcLinear),       sizeof(VkBool32)},
+            {14, offsetof(SpecData, dstBt2020Trc),    sizeof(VkBool32)},
+            {15, offsetof(SpecData, sharpChroma),     sizeof(VkBool32)},
+            {16, offsetof(SpecData, enableSharpen),   sizeof(VkBool32)},
+            {17, offsetof(SpecData, sceneDetect),     sizeof(VkBool32)},
+            {18, offsetof(SpecData, dstPq),           sizeof(VkBool32)},
+            {19, offsetof(SpecData, srcPq),           sizeof(VkBool32)},
+            {20, offsetof(SpecData, hdrSdrNits),      sizeof(float)},
+            {21, offsetof(SpecData, hdrScrgbNits),    sizeof(float)},
+            {22, offsetof(SpecData, sharpenStrength), sizeof(float)},
+            {23, offsetof(SpecData, crtcLutMode),     sizeof(uint32_t)},
         }};
+
+        const bool src_linear = (src_mode == 1u);
+        const bool src_pq = (src_mode == 2u);
+        const uint32_t crtc_lut_mode = (src_mode >= 3u) ? (src_mode - 2u) : 0u;
+        const bool use_scrgb_mat = hdr_pq && src_linear;
+        const bool eff_convert_gamut = hdr_pq ? use_scrgb_mat : convert_gamut;
+        const auto &eff_gm = use_scrgb_mat ? scrgb_to_bt2020_matrix : gamut_matrix;
 
         SpecData sd{};
         sd.exact1To1 = exact_1to1 ? VK_TRUE : VK_FALSE;
         sd.hasCursor = has_cursor ? VK_TRUE : VK_FALSE;
         sd.enableDither = cfg.dither ? VK_TRUE : VK_FALSE;
-        sd.convertGamut = convert_gamut ? VK_TRUE : VK_FALSE;
-        for (size_t k = 0; k < 9; ++k) sd.gm[k] = gamut_matrix[k];
+        sd.convertGamut = eff_convert_gamut ? VK_TRUE : VK_FALSE;
+        for (size_t k = 0; k < 9; ++k) sd.gm[k] = eff_gm[k];
         sd.srcLinear = src_linear ? VK_TRUE : VK_FALSE;
-        sd.dstBt2020Trc = (cfg.color_space == ColorSpace::Bt2020) ? VK_TRUE : VK_FALSE;
+        sd.dstBt2020Trc = (!hdr_pq && cfg.color_space == ColorSpace::Bt2020) ? VK_TRUE : VK_FALSE;
+        sd.sharpChroma = cfg.sharp_chroma ? VK_TRUE : VK_FALSE;
+        sd.enableSharpen = (!exact_1to1 && cfg.sharpen > 0.001f) ? VK_TRUE : VK_FALSE;
+        sd.sceneDetect = scene_detect_active ? VK_TRUE : VK_FALSE;
+        sd.dstPq = hdr_pq ? VK_TRUE : VK_FALSE;
+        sd.srcPq = src_pq ? VK_TRUE : VK_FALSE;
+        sd.hdrSdrNits = cfg.hdr_sdr_nits;
+        sd.hdrScrgbNits = cfg.hdr_scrgb_nits;
+        sd.sharpenStrength = std::clamp(cfg.sharpen, 0.0f, 1.0f);
+        sd.crtcLutMode = crtc_lut_mode;
 
         VkSpecializationInfo sinfo{static_cast<uint32_t>(spec_entries.size()), spec_entries.data(),
                                    sizeof(SpecData), &sd};
@@ -1465,13 +1882,16 @@ std::expected<std::unique_ptr<VulkanCompute>, std::string> VulkanCompute::create
     const Config &cfg,
     bool convert_gamut,
     const std::array<float, 9> &gamut_matrix,
-    std::string_view drm_card_path) {
+    std::string_view drm_card_path,
+    bool hdr_pq) {
     auto vc = std::unique_ptr<VulkanCompute>(new VulkanCompute());
     vc->impl_ = std::make_unique<Impl>();
     Impl *impl = vc->impl_.get();
     impl->cfg = cfg;
     impl->convert_gamut = convert_gamut;
+    impl->hdr_pq = hdr_pq;
     impl->gamut_matrix = gamut_matrix;
+    impl->scrgb_to_bt2020_matrix = compute_gamut_matrix(kPrimariesBt709, kPrimariesBt2020);
 
     const uint32_t resolved_dev_idx = resolve_vulkan_device_index(
         cfg.device_index, cfg.device_explicit, drm_card_path);
@@ -1494,11 +1914,15 @@ std::expected<std::unique_ptr<VulkanCompute>, std::string> VulkanCompute::create
         auto pfn_get_props = impl->load_inst<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties");
         pfn_get_props(impl->vkctx->phys_dev, &props);
         std::cerr << std::format(
-            "[vulkan] device[{}]='{}' isolated compute_qf={} push_desc={} video_maint1={} gpu_ts={}\n",
+            "[vulkan] device[{}]='{}' isolated compute_qf={} push_desc={} video_maint1={} gpu_ts={} scene_det={} hdr_pq={} sharp_chroma={} sharpen={:.2f}\n",
             resolved_dev_idx, props.deviceName, impl->compute_qf_idx,
             impl->use_push_descriptors ? "yes" : "no",
             impl->compute_has_video_maint1 ? "yes" : "no",
-            impl->use_gpu_timestamps ? "yes" : "no");
+            impl->use_gpu_timestamps ? "yes" : "no",
+            impl->scene_detect_active ? "yes" : "no",
+            impl->hdr_pq ? "yes" : "no",
+            cfg.sharp_chroma ? "yes" : "no",
+            cfg.sharpen);
     }
 
     return vc;
@@ -1545,12 +1969,13 @@ std::expected<void, std::string> VulkanCompute::configure_output(uint32_t width,
     impl_->out_height = height;
 
     // Precompute static color-space/range affine matrix & output extent once
-    const float kr = (impl_->cfg.color_space == ColorSpace::Bt2020) ? 0.2627f : 0.2126f;
-    const float kb = (impl_->cfg.color_space == ColorSpace::Bt2020) ? 0.0593f : 0.0722f;
+    const bool use_bt2020 = (impl_->cfg.color_space == ColorSpace::Bt2020) || impl_->hdr_pq;
+    const float kr = use_bt2020 ? 0.2627f : 0.2126f;
+    const float kb = use_bt2020 ? 0.0593f : 0.0722f;
     const float kg = 1.0f - kr - kb;
 
     const bool is_p010 = (impl_->cfg.pixfmt == PixelFormat::P010);
-    const bool is_limited = (impl_->cfg.color_range == ColorRange::Limited);
+    const bool is_limited = (impl_->cfg.color_range == ColorRange::Limited) || impl_->hdr_pq;
     const float y_scale  = is_limited ? (is_p010 ? (876.0f / 1023.0f) : (219.0f / 255.0f)) : 1.0f;
     const float y_offset = is_limited ? (is_p010 ? (64.0f / 1023.0f)  : (16.0f / 255.0f))  : 0.0f;
     const float c_scale  = is_limited ? (is_p010 ? (896.0f / 1023.0f) : (224.0f / 255.0f)) : 1.0f;
@@ -1672,21 +2097,6 @@ std::expected<VulkanCompute::SubmittedFrame, std::string> VulkanCompute::submit_
         (static_cast<uint32_t>(crop_w) == impl_->out_width) &&
         (static_cast<uint32_t>(crop_h) == impl_->out_height);
 
-    // Use hardware _SRGB texture view for free exact sRGB->linear decoding whenever
-    // scaling (true linear-light filtering) or gamut-converting 8-bit inputs.
-    const bool want_srgb_view = !src.is_linear_fp16 &&
-                                src.srgb_view != VK_NULL_HANDLE &&
-                                (!exact_1to1 || impl_->convert_gamut);
-    const bool src_linear = src.is_linear_fp16 || want_srgb_view;
-    const VkImageView active_src_view = want_srgb_view ? src.srgb_view : src.view;
-
-    auto pipe_res = impl_->get_or_create_pipeline(exact_1to1, has_cursor, src_linear);
-    if (!pipe_res) {
-        av_frame_free(&dst_frame);
-        return std::unexpected(pipe_res.error());
-    }
-    VkPipeline pipe = *pipe_res;
-
     const size_t nslots = impl_->slots.size();
     uint32_t slot_idx = static_cast<uint32_t>(impl_->slot_cursor);
     for (size_t probe = 0; probe < nslots; ++probe) {
@@ -1701,6 +2111,63 @@ std::expected<VulkanCompute::SubmittedFrame, std::string> VulkanCompute::submit_
     }
     impl_->slot_cursor = (slot_idx + 1) % nslots;
     CmdSlot &sl = impl_->slots[slot_idx];
+
+    const bool use_crtc_lut = impl_->hdr_pq && kf.crtc_color && kf.crtc_color->has_gamma;
+    if (use_crtc_lut) {
+        if (auto lut_res = impl_->sync_crtc_color(sl, *kf.crtc_color); !lut_res) {
+            av_frame_free(&dst_frame);
+            return std::unexpected(lut_res.error());
+        }
+    }
+
+    uint32_t src_mode = 0u;
+    VkImageView active_src_view = src.view;
+    if (impl_->hdr_pq) {
+        // In HDR10 PQ mode:
+        //   - When CRTC GAMMA_LUT is active (e.g. KWin 6.2+ gamma-2.2 -> PQ offloading):
+        //     - src_mode=4: Fast LDS mono 1D LUT (direct index, bit-exact on 10-bit 1:1, 0 TMU ops)
+        //     - src_mode=5: Fast LDS RGB 1D LUT (direct index, bit-exact on 10-bit 1:1 Night Light/ICC)
+        //     - src_mode=6: Fast LDS mono 1D LUT (linear interp, 8-bit or downscale without CAS)
+        //     - src_mode=3: Exact sampler2D DEGAMMA_LUT -> 3x3 CTM -> GAMMA_LUT fallback
+        //   - src_mode=1: FP16 linear scRGB without CRTC GAMMA_LUT -> BT.2020 + ST.2084 PQ
+        //   - src_mode=2: Direct-scanout 10-bit PQ without CRTC GAMMA_LUT -> passthrough + nit cursor
+        if (use_crtc_lut) {
+            const bool is_10bit = is_10bit_unorm_fourcc(kf.primary.drm_fourcc);
+            const bool cas_active = (!exact_1to1 && impl_->cfg.sharpen > 0.001f);
+            if (impl_->crtc_fast_lut_kind == CrtcFastLutKind::Mono) {
+                if (exact_1to1 && is_10bit) {
+                    src_mode = 4u;
+                } else if (!src.is_linear_fp16 && !cas_active) {
+                    src_mode = 6u;
+                } else {
+                    src_mode = 3u;
+                }
+            } else if (impl_->crtc_fast_lut_kind == CrtcFastLutKind::Rgb && exact_1to1 && is_10bit) {
+                src_mode = 5u;
+            } else {
+                src_mode = 3u;
+            }
+        } else {
+            src_mode = src.is_linear_fp16 ? 1u : 2u;
+        }
+        active_src_view = src.view;
+    } else {
+        // Use hardware _SRGB texture view for free exact sRGB->linear decoding whenever
+        // scaling (true linear-light filtering) or gamut-converting 8-bit inputs.
+        const bool want_srgb_view = !src.is_linear_fp16 &&
+                                    src.srgb_view != VK_NULL_HANDLE &&
+                                    (!exact_1to1 || impl_->convert_gamut);
+        const bool src_linear = src.is_linear_fp16 || want_srgb_view;
+        src_mode = src_linear ? 1u : 0u;
+        active_src_view = want_srgb_view ? src.srgb_view : src.view;
+    }
+
+    auto pipe_res = impl_->get_or_create_pipeline(exact_1to1, has_cursor, src_mode);
+    if (!pipe_res) {
+        av_frame_free(&dst_frame);
+        return std::unexpected(pipe_res.error());
+    }
+    VkPipeline pipe = *pipe_res;
     sl.submit_t0 = std::chrono::steady_clock::now();
 
     impl_->pfn_reset_cp(impl_->compute_dev, sl.pool, 0);
@@ -1740,19 +2207,32 @@ std::expected<VulkanCompute::SubmittedFrame, std::string> VulkanCompute::submit_
         }
     }
 
+    constexpr VkDeviceSize kSceneBytes = SceneStats::kU32Count * sizeof(uint32_t);
     VkDescriptorImageInfo src_di{impl_->linear_sampler, active_src_view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo cur_di{impl_->linear_sampler, cur_img.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo y_di{VK_NULL_HANDLE, dst_alias->y_view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo uv_di{VK_NULL_HANDLE, dst_alias->uv_view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorBufferInfo scene_bi{sl.scene_dev_buf, 0, kSceneBytes};
+    VkDescriptorImageInfo degamma_di{impl_->linear_sampler, impl_->crtc_degamma_tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo gamma_di{impl_->linear_sampler, impl_->crtc_gamma_tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorBufferInfo crtc_bi{impl_->crtc_ubo_buf, 0, sizeof(CrtcColorUboData)};
 
     VkDescriptorSet ds = impl_->use_push_descriptors ? VK_NULL_HANDLE : sl.desc_set;
-    std::array<VkWriteDescriptorSet, 4> writes{};
+    std::array<VkWriteDescriptorSet, 8> writes{};
     writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &src_di, nullptr, nullptr};
     writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cur_di, nullptr, nullptr};
     writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &y_di, nullptr, nullptr};
     writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &uv_di, nullptr, nullptr};
+    writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &scene_bi, nullptr};
+    writes[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &degamma_di, nullptr, nullptr};
+    writes[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &gamma_di, nullptr, nullptr};
+    writes[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 7, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &crtc_bi, nullptr};
     if (!impl_->use_push_descriptors) {
         impl_->pfn_update_ds(impl_->compute_dev, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    }
+
+    if (impl_->scene_detect_active && sl.scene_dev_buf != VK_NULL_HANDLE) {
+        impl_->pfn_cmd_fill_buf(sl.cmd, sl.scene_dev_buf, 0, kSceneBytes, 0u);
     }
 
     std::array<VkImageMemoryBarrier2, 3> pre_barriers{};
@@ -1798,7 +2278,25 @@ std::expected<VulkanCompute::SubmittedFrame, std::string> VulkanCompute::submit_
         b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     }
 
-    VkDependencyInfo dep_pre{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, nb_pre, pre_barriers.data()};
+    VkBufferMemoryBarrier2 pre_scene_bar{};
+    uint32_t nb_pre_buf = 0;
+    if (impl_->scene_detect_active && sl.scene_dev_buf != VK_NULL_HANDLE) {
+        pre_scene_bar.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+        pre_scene_bar.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        pre_scene_bar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        pre_scene_bar.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        pre_scene_bar.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        pre_scene_bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre_scene_bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre_scene_bar.buffer = sl.scene_dev_buf;
+        pre_scene_bar.offset = 0;
+        pre_scene_bar.size = kSceneBytes;
+        nb_pre_buf = 1;
+    }
+
+    VkDependencyInfo dep_pre{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr,
+                             nb_pre_buf, nb_pre_buf ? &pre_scene_bar : nullptr,
+                             nb_pre, pre_barriers.data()};
     impl_->pfn_cmd_barrier2(sl.cmd, &dep_pre);
 
     impl_->pfn_cmd_bind_pipe(sl.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
@@ -1886,8 +2384,38 @@ std::expected<VulkanCompute::SubmittedFrame, std::string> VulkanCompute::submit_
         b.image = cur_img.image;
         b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     }
-    VkDependencyInfo dep_post{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, nb_post, post_barriers.data()};
+    VkBufferMemoryBarrier2 post_scene_bar{};
+    uint32_t nb_post_buf = 0;
+    if (impl_->scene_detect_active && sl.scene_dev_buf != VK_NULL_HANDLE) {
+        post_scene_bar.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+        post_scene_bar.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        post_scene_bar.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        post_scene_bar.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        post_scene_bar.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        post_scene_bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post_scene_bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post_scene_bar.buffer = sl.scene_dev_buf;
+        post_scene_bar.offset = 0;
+        post_scene_bar.size = kSceneBytes;
+        nb_post_buf = 1;
+    }
+    VkDependencyInfo dep_post{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr,
+                              nb_post_buf, nb_post_buf ? &post_scene_bar : nullptr,
+                              nb_post, post_barriers.data()};
     impl_->pfn_cmd_barrier2(sl.cmd, &dep_post);
+
+    if (impl_->scene_detect_active && sl.scene_dev_buf != VK_NULL_HANDLE && sl.scene_buf != VK_NULL_HANDLE) {
+        VkBufferCopy region{0, 0, kSceneBytes};
+        impl_->pfn_cmd_copy_buf(sl.cmd, sl.scene_dev_buf, sl.scene_buf, 1, &region);
+        VkBufferMemoryBarrier2 host_bar{
+            VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, nullptr,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+            sl.scene_buf, 0, kSceneBytes};
+        VkDependencyInfo dep_host{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 1, &host_bar, 0, nullptr};
+        impl_->pfn_cmd_barrier2(sl.cmd, &dep_host);
+    }
 
     if (impl_->pfn_end_cb(sl.cmd) != VK_SUCCESS) {
         av_frame_free(&dst_frame);
@@ -1908,20 +2436,46 @@ std::expected<VulkanCompute::SubmittedFrame, std::string> VulkanCompute::submit_
 
     sl.in_use.store(true, std::memory_order_release);
 
-    dst_frame->color_range = (impl_->cfg.color_range == ColorRange::Full) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
-    dst_frame->colorspace = (impl_->cfg.color_space == ColorSpace::Bt2020) ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
-    dst_frame->color_primaries = (impl_->cfg.color_space == ColorSpace::Bt2020) ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
-    dst_frame->color_trc = (impl_->cfg.color_space == ColorSpace::Bt2020) ? AVCOL_TRC_BT2020_10 : AVCOL_TRC_BT709;
+    const bool use_bt2020 = (impl_->cfg.color_space == ColorSpace::Bt2020) || impl_->hdr_pq;
+    dst_frame->color_range = (impl_->cfg.color_range == ColorRange::Full && !impl_->hdr_pq)
+        ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+    dst_frame->colorspace = use_bt2020 ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
+    dst_frame->color_primaries = use_bt2020 ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
+    dst_frame->color_trc = impl_->hdr_pq
+        ? AVCOL_TRC_SMPTE2084
+        : (use_bt2020 ? AVCOL_TRC_BT2020_10 : AVCOL_TRC_BT709);
     dst_frame->chroma_location = AVCHROMA_LOC_LEFT;
 
     return SubmittedFrame{dst_frame, slot_idx};
 }
 
-void VulkanCompute::wait_slot(uint32_t slot_idx) noexcept {
+void VulkanCompute::wait_slot(uint32_t slot_idx, SceneStats *scene_out) noexcept {
     if (!impl_ || slot_idx >= impl_->slots.size()) return;
     CmdSlot &sl = impl_->slots[slot_idx];
     if (!sl.in_use.load(std::memory_order_acquire)) return;
     impl_->pfn_wait_fences(impl_->compute_dev, 1, &sl.fence, VK_TRUE, UINT64_MAX);
+
+    if (scene_out) {
+        if (impl_->scene_detect_active && sl.scene_ptr && impl_->out_width >= 2u && impl_->out_height >= 2u) {
+            constexpr size_t kOffHistY  = SceneStats::kGridCells;
+            constexpr size_t kOffHistCb = kOffHistY + SceneStats::kHistBins;
+            constexpr size_t kOffHistCr = kOffHistCb + SceneStats::kChromaBins;
+            std::memcpy(scene_out->grid.data(), sl.scene_ptr,
+                        SceneStats::kGridCells * sizeof(uint32_t));
+            std::memcpy(scene_out->hist.data(), sl.scene_ptr + kOffHistY,
+                        SceneStats::kHistBins * sizeof(uint32_t));
+            std::memcpy(scene_out->hist_cb.data(), sl.scene_ptr + kOffHistCb,
+                        SceneStats::kChromaBins * sizeof(uint32_t));
+            std::memcpy(scene_out->hist_cr.data(), sl.scene_ptr + kOffHistCr,
+                        SceneStats::kChromaBins * sizeof(uint32_t));
+            // Exact tile count emitted by lane 0 of each 32x32 workgroup (zero GPU totalBlocks atomic)
+            scene_out->total_blocks = ((impl_->out_width + 31u) / 32u) * ((impl_->out_height + 31u) / 32u);
+            scene_out->valid = (scene_out->total_blocks > 0u);
+        } else {
+            scene_out->valid = false;
+            scene_out->total_blocks = 0;
+        }
+    }
 
     uint64_t comp_ns = 0;
     bool got_gpu_ts = false;
@@ -1946,11 +2500,19 @@ void VulkanCompute::wait_slot(uint32_t slot_idx) noexcept {
     sl.in_use.notify_one();
 }
 
-std::expected<AVFrame *, std::string> VulkanCompute::process_frame(const KmsFrame &kf) {
+std::expected<AVFrame *, std::string> VulkanCompute::process_frame(const KmsFrame &kf, SceneStats *scene_out) {
     auto res = submit_frame(kf);
     if (!res) return std::unexpected(res.error());
-    wait_slot(res->slot_idx);
+    wait_slot(res->slot_idx, scene_out);
     return res->frame;
+}
+
+bool VulkanCompute::scene_detect_enabled() const noexcept {
+    return impl_ && impl_->scene_detect_active;
+}
+
+bool VulkanCompute::hdr_pq_enabled() const noexcept {
+    return impl_ && impl_->hdr_pq;
 }
 
 AVBufferRef *VulkanCompute::hw_device_ref() const noexcept { return impl_->hw_device_ref; }
@@ -1965,8 +2527,9 @@ ComputeStats VulkanCompute::stats() const noexcept {
 }
 
 std::expected<VulkanCompute::TestDmaBuf, std::string> VulkanCompute::create_test_dmabuf(
-    uint32_t width, uint32_t height, uint32_t frame_idx, bool is_cursor, bool is_fp16) {
-    const VkFormat test_fmt = is_fp16 ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_B8G8R8A8_UNORM;
+    uint32_t width, uint32_t height, uint32_t frame_idx, bool is_cursor, bool is_fp16, bool is_rgb10, uint32_t scene_id) {
+    const VkFormat test_fmt = is_fp16 ? VK_FORMAT_R16G16B16A16_SFLOAT
+                            : (is_rgb10 ? VK_FORMAT_A2R10G10B10_UNORM_PACK32 : VK_FORMAT_B8G8R8A8_UNORM);
     VkDrmFormatModifierPropertiesListEXT mod_list{VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT, nullptr, 0, nullptr};
     VkFormatProperties2 fp2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &mod_list, {}};
     impl_->pfn_get_fmt_props2(impl_->vkctx->phys_dev, test_fmt, &fp2);
@@ -2077,6 +2640,19 @@ std::expected<VulkanCompute::TestDmaBuf, std::string> VulkanCompute::create_test
                 px16[idx + 3] = a_v;
             }
         }
+    } else if (is_rgb10) {
+        // Fill 10-bit A2R10G10B10 PQ-encoded BT.2020 test pattern (~500 nits highlights, ~100 nits midtones)
+        auto *px = static_cast<uint32_t *>(mapped);
+        const uint32_t bar_x = (frame_idx * 37u) % width;
+        for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < width; ++x) {
+                const bool in_bar = (x >= bar_x && x < bar_x + 64);
+                const uint32_t r10 = in_bar ? 760u : static_cast<uint32_t>(180u + (x * 420u) / width);
+                const uint32_t g10 = static_cast<uint32_t>(160u + (y * 400u) / height);
+                const uint32_t b10 = 320u;
+                px[static_cast<size_t>(y) * width + x] = (3u << 30) | ((r10 & 1023u) << 20) | ((g10 & 1023u) << 10) | (b10 & 1023u);
+            }
+        }
     } else {
         auto *px = static_cast<uint32_t *>(mapped);
         for (uint32_t y = 0; y < height; ++y) {
@@ -2084,6 +2660,13 @@ std::expected<VulkanCompute::TestDmaBuf, std::string> VulkanCompute::create_test
                 if (is_cursor) {
                     bool arrow = (x < 16 && y < 16 && x <= y);
                     px[static_cast<size_t>(y) * width + x] = arrow ? 0xFFFFFFFFu : 0x00000000u;
+                } else if ((scene_id & 1u) != 0u) {
+                    // Distinct bright/inverted scene for scene-cut detection tests
+                    const uint32_t bar_x = (frame_idx * 37u) % width;
+                    uint8_t r = (x >= bar_x && x < bar_x + 64) ? 20u : static_cast<uint8_t>(255u - (y * 120u) / height);
+                    uint8_t g = static_cast<uint8_t>(220u - (x * 100u) / width);
+                    uint8_t b = 240u;
+                    px[static_cast<size_t>(y) * width + x] = (0xFFu << 24) | (r << 16) | (g << 8) | b;
                 } else {
                     const uint32_t bar_x = (frame_idx * 37u) % width;
                     uint8_t r = (x >= bar_x && x < bar_x + 64) ? 240u : static_cast<uint8_t>((x * 255u) / width);

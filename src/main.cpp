@@ -120,10 +120,13 @@ int main(int argc, char **argv) {
         }
         for (size_t i = 0; i < disps->size(); ++i) {
             const auto &d = (*disps)[i];
+            const std::string hdr_str = d.hdr_metadata.active
+                ? std::format("  [HDR10, {:.0f} nits]", d.hdr_metadata.max_display_nits)
+                : "";
             std::cout << std::format(
-                "[{}] {:<10} {}x{}@{:.1f}Hz  {}  crtc={}  plane={}  cursor={}\n",
+                "[{}] {:<10} {}x{}@{:.1f}Hz  {}  crtc={}  plane={}  cursor={}{}\n",
                 i, d.connector_name, d.width, d.height, d.refresh_hz,
-                d.card_path, d.crtc_id, d.primary_plane_id, d.cursor_plane_id);
+                d.card_path, d.crtc_id, d.primary_plane_id, d.cursor_plane_id, hdr_str);
         }
         return 0;
     }
