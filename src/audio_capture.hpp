@@ -66,14 +66,28 @@ public:
         ratio_ppm_.store(0, std::memory_order_relaxed);
     }
 
-    /// Trims buffered audio to the latest `target_cushion_` frames on pause->resume so
-    /// playback resumes immediately with a click-free 1.33 ms fade-in and zero silence gap.
-    void trim_to_cushion() noexcept {
+    /// Keeps ring buffer fresh while paused (called periodically by the consumer thread)
+    /// so long pauses (>1.36 s) never fill the ring and stall incoming live PipeWire frames.
+    /// `extra_frames` retains enough pre-buffered samples for large encoder frames (e.g. FLAC 4608).
+    void drain_excess_to_cushion(size_t extra_frames = 0) noexcept {
+        const size_t keep = std::min<size_t>(target_cushion_ + extra_frames, kCapFrames / 2);
         const uint64_t w = write_pos_.load(std::memory_order_acquire);
         const uint64_t r = read_pos_.load(std::memory_order_relaxed);
         const uint64_t avail = (w >= r) ? (w - r) : 0;
-        if (avail >= target_cushion_) {
-            read_pos_.store(w - target_cushion_, std::memory_order_release);
+        if (avail > keep) {
+            read_pos_.store(w - keep, std::memory_order_release);
+        }
+    }
+
+    /// Trims buffered audio to the latest `target_cushion_ + extra_frames` frames on pause->resume
+    /// so playback resumes immediately with a click-free 1.33 ms fade-in and zero silence gap.
+    void trim_to_cushion(size_t extra_frames = 0) noexcept {
+        const size_t keep = std::min<size_t>(target_cushion_ + extra_frames, kCapFrames / 2);
+        const uint64_t w = write_pos_.load(std::memory_order_acquire);
+        const uint64_t r = read_pos_.load(std::memory_order_relaxed);
+        const uint64_t avail = (w >= r) ? (w - r) : 0;
+        if (avail >= keep) {
+            read_pos_.store(w - keep, std::memory_order_release);
             primed_ = false;
             was_idle_ = false;
             frac_ = 0.0;
@@ -344,8 +358,13 @@ public:
     /// Resets ring buffers and PI resamplers to synchronize sample 0 with the video start timestamp.
     void reset_sync() noexcept;
 
+    /// Discards excess frames while paused so live audio keeps flowing into the ring.
+    /// Must be called from the consumer thread (vkcap-aenc).
+    void drain_while_paused(size_t extra_frames = 0) noexcept;
+
     /// Trims ring buffers to the live jitter cushion on pause->resume for zero-dropout resumption.
-    void resume_sync() noexcept;
+    /// Must be called from the consumer thread (vkcap-aenc).
+    void resume_sync(size_t extra_frames = 0) noexcept;
 
     /// Reads exactly `nb_frames` interleaved stereo float32 frames (2 * nb_frames floats)
     /// into `dst`, independently drift-resampling and mixing system audio + microphone

@@ -116,6 +116,10 @@ struct CachedSrcImage {
     uint32_t drm_fourcc = 0;
     uint64_t modifier = DRM_FORMAT_MOD_INVALID;
     bool has_modifier = false;
+    uint32_t num_planes = 0;
+    std::array<uint32_t, 4> plane_offsets{};
+    std::array<uint32_t, 4> plane_strides{};
+    std::array<uint64_t, 4> plane_inodes{};
 };
 
 struct CachedDstAlias {
@@ -237,6 +241,161 @@ uint32_t resolve_vulkan_device_index(uint32_t default_idx, bool explicit_dev, st
     return matched_idx;
 }
 
+GpuEncodeSupport probe_physical_device_encode_support(
+    VkPhysicalDevice phys,
+    PFN_vkGetPhysicalDeviceProperties pfn_get_props,
+    PFN_vkEnumerateDeviceExtensionProperties pfn_enum_exts,
+    PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR pfn_get_caps) {
+    GpuEncodeSupport out{};
+    if (!phys || !pfn_enum_exts) return out;
+
+    if (pfn_get_props) {
+        VkPhysicalDeviceProperties props{};
+        pfn_get_props(phys, &props);
+        out.device_name = props.deviceName;
+    }
+
+    uint32_t ext_cnt = 0;
+    if (pfn_enum_exts(phys, nullptr, &ext_cnt, nullptr) != VK_SUCCESS) {
+        return out;
+    }
+    std::vector<VkExtensionProperties> exts(ext_cnt);
+    pfn_enum_exts(phys, nullptr, &ext_cnt, exts.data());
+    out.probed = true;
+    out.av1 = {};
+    out.hevc = {};
+    out.h264 = {};
+    for (const auto &e : exts) {
+        if (std::strcmp(e.extensionName, VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME) == 0) out.av1.supported = true;
+        else if (std::strcmp(e.extensionName, VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME) == 0) out.hevc.supported = true;
+        else if (std::strcmp(e.extensionName, VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME) == 0) out.h264.supported = true;
+    }
+
+    if (!pfn_get_caps || !out.has_any_codec()) return out;
+
+    auto probe_codec = [&](Codec codec, CodecEncodeCaps &dst) {
+        if (!dst.supported) return;
+        auto query_profile = [&](VkVideoComponentBitDepthFlagBitsKHR bd,
+                                 VkVideoCapabilitiesKHR &vcaps,
+                                 VkVideoEncodeCapabilitiesKHR &enc_c,
+                                 bool *out_supports_b = nullptr) -> bool {
+            VkVideoProfileInfoKHR prof{};
+            prof.sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR;
+            prof.chromaSubsampling = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR;
+            prof.lumaBitDepth = bd;
+            prof.chromaBitDepth = bd;
+
+            VkVideoEncodeAV1ProfileInfoKHR av1_p{VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR, nullptr, STD_VIDEO_AV1_PROFILE_MAIN};
+            VkVideoEncodeH265ProfileInfoKHR h265_p{VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PROFILE_INFO_KHR, nullptr,
+                                                   (bd == VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR)
+                                                       ? STD_VIDEO_H265_PROFILE_IDC_MAIN_10
+                                                       : STD_VIDEO_H265_PROFILE_IDC_MAIN};
+            VkVideoEncodeH264ProfileInfoKHR h264_p{VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PROFILE_INFO_KHR, nullptr, STD_VIDEO_H264_PROFILE_IDC_HIGH};
+
+            VkVideoEncodeAV1CapabilitiesKHR av1_c{};
+            av1_c.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR;
+            VkVideoEncodeH265CapabilitiesKHR h265_c{};
+            h265_c.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR;
+            VkVideoEncodeH264CapabilitiesKHR h264_c{};
+            h264_c.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR;
+
+            enc_c = {};
+            enc_c.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR;
+            switch (codec) {
+                case Codec::Av1:
+                    prof.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+                    prof.pNext = &av1_p;
+                    enc_c.pNext = &av1_c;
+                    break;
+                case Codec::Hevc:
+                    prof.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
+                    prof.pNext = &h265_p;
+                    enc_c.pNext = &h265_c;
+                    break;
+                case Codec::H264:
+                    if (bd == VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR) return false;
+                    prof.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
+                    prof.pNext = &h264_p;
+                    enc_c.pNext = &h264_c;
+                    break;
+            }
+
+            vcaps = {};
+            vcaps.sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR;
+            vcaps.pNext = &enc_c;
+            if (pfn_get_caps(phys, &prof, &vcaps) != VK_SUCCESS) {
+                return false;
+            }
+            if (out_supports_b) {
+                switch (codec) {
+                    case Codec::Av1:
+                        *out_supports_b = (av1_c.maxBidirectionalCompoundReferenceCount > 0 &&
+                                           av1_c.maxBidirectionalCompoundGroup1ReferenceCount > 0 &&
+                                           av1_c.maxBidirectionalCompoundGroup2ReferenceCount > 0);
+                        break;
+                    case Codec::Hevc:
+                        *out_supports_b = (h265_c.maxBPictureL0ReferenceCount > 0 &&
+                                           h265_c.maxL1ReferenceCount > 0);
+                        break;
+                    case Codec::H264:
+                        *out_supports_b = (h264_c.maxBPictureL0ReferenceCount > 0 &&
+                                           h264_c.maxL1ReferenceCount > 0);
+                        break;
+                }
+            }
+            return true;
+        };
+
+        auto apply_caps = [&](const VkVideoCapabilitiesKHR &vc,
+                              const VkVideoEncodeCapabilitiesKHR &ec,
+                              bool b_ok) {
+            if (ec.maxQualityLevels > 0) {
+                dst.max_quality_levels = ec.maxQualityLevels;
+            }
+            dst.max_coded_width = vc.maxCodedExtent.width;
+            dst.max_coded_height = vc.maxCodedExtent.height;
+            dst.max_hw_bitrate = ec.maxBitrate;
+            dst.supports_b_frames = b_ok;
+            dst.max_active_refs = vc.maxActiveReferencePictures;
+            if (ec.rateControlModes != 0) {
+                dst.supports_vbr = (ec.rateControlModes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR) != 0;
+                dst.supports_cbr = (ec.rateControlModes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR) != 0;
+                dst.supports_cqp = (ec.rateControlModes &
+                    (VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR |
+                     VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DEFAULT_KHR)) != 0;
+            }
+        };
+
+        VkVideoCapabilitiesKHR vcaps8{};
+        VkVideoEncodeCapabilitiesKHR enc_c8{};
+        bool supports_b8 = false;
+        const bool supports_8bit =
+            query_profile(VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR, vcaps8, enc_c8, &supports_b8);
+        if (supports_8bit) {
+            apply_caps(vcaps8, enc_c8, supports_b8);
+        }
+
+        // Probe actual 10-bit P010 hardware support for this codec
+        VkVideoCapabilitiesKHR vcaps10{};
+        VkVideoEncodeCapabilitiesKHR enc_c10{};
+        bool supports_b10 = false;
+        dst.supports_10bit =
+            query_profile(VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR, vcaps10, enc_c10, &supports_b10);
+        if (!supports_8bit) {
+            if (dst.supports_10bit) {
+                apply_caps(vcaps10, enc_c10, supports_b10);
+            } else {
+                dst.supported = false;
+            }
+        }
+    };
+
+    probe_codec(Codec::Av1, out.av1);
+    probe_codec(Codec::Hevc, out.hevc);
+    probe_codec(Codec::H264, out.h264);
+    return out;
+}
+
 }  // namespace
 
 GpuEncodeSupport probe_gpu_encode_support(uint32_t device_index,
@@ -262,136 +421,29 @@ GpuEncodeSupport probe_gpu_encode_support(uint32_t device_index,
         std::vector<VkPhysicalDevice> devs(dev_count);
         if (vkEnumeratePhysicalDevices(inst, &dev_count, devs.data()) == VK_SUCCESS) {
             VkPhysicalDevice phys = devs[std::min<uint32_t>(target_idx, dev_count - 1)];
-            VkPhysicalDeviceProperties props{};
-            vkGetPhysicalDeviceProperties(phys, &props);
-            out.device_name = props.deviceName;
-
-            uint32_t ext_cnt = 0;
-            if (vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_cnt, nullptr) == VK_SUCCESS) {
-                std::vector<VkExtensionProperties> exts(ext_cnt);
-                vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_cnt, exts.data());
-                out.probed = true;
-                out.av1 = {};
-                out.hevc = {};
-                out.h264 = {};
-                for (const auto &e : exts) {
-                    if (std::strcmp(e.extensionName, VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME) == 0) out.av1.supported = true;
-                    else if (std::strcmp(e.extensionName, VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME) == 0) out.hevc.supported = true;
-                    else if (std::strcmp(e.extensionName, VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME) == 0) out.h264.supported = true;
-                }
-
-                auto pfn_get_caps = reinterpret_cast<PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR>(
-                    vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR"));
-                if (pfn_get_caps && out.has_any_codec()) {
-                    auto probe_codec = [&](Codec codec, CodecEncodeCaps &dst) {
-                        if (!dst.supported) return;
-                        auto query_profile = [&](VkVideoComponentBitDepthFlagBitsKHR bd,
-                                                 VkVideoCapabilitiesKHR &vcaps,
-                                                 VkVideoEncodeCapabilitiesKHR &enc_c,
-                                                 bool *out_supports_b = nullptr) -> bool {
-                            VkVideoProfileInfoKHR prof{};
-                            prof.sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR;
-                            prof.chromaSubsampling = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR;
-                            prof.lumaBitDepth = bd;
-                            prof.chromaBitDepth = bd;
-
-                            VkVideoEncodeAV1ProfileInfoKHR av1_p{VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR, nullptr, STD_VIDEO_AV1_PROFILE_MAIN};
-                            VkVideoEncodeH265ProfileInfoKHR h265_p{VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PROFILE_INFO_KHR, nullptr,
-                                                                   (bd == VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR)
-                                                                       ? STD_VIDEO_H265_PROFILE_IDC_MAIN_10
-                                                                       : STD_VIDEO_H265_PROFILE_IDC_MAIN};
-                            VkVideoEncodeH264ProfileInfoKHR h264_p{VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PROFILE_INFO_KHR, nullptr, STD_VIDEO_H264_PROFILE_IDC_HIGH};
-
-                            VkVideoEncodeAV1CapabilitiesKHR av1_c{};
-                            av1_c.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR;
-                            VkVideoEncodeH265CapabilitiesKHR h265_c{};
-                            h265_c.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR;
-                            VkVideoEncodeH264CapabilitiesKHR h264_c{};
-                            h264_c.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR;
-
-                            enc_c = {};
-                            enc_c.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR;
-                            switch (codec) {
-                                case Codec::Av1:
-                                    prof.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
-                                    prof.pNext = &av1_p;
-                                    enc_c.pNext = &av1_c;
-                                    break;
-                                case Codec::Hevc:
-                                    prof.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
-                                    prof.pNext = &h265_p;
-                                    enc_c.pNext = &h265_c;
-                                    break;
-                                case Codec::H264:
-                                    if (bd == VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR) return false;
-                                    prof.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
-                                    prof.pNext = &h264_p;
-                                    enc_c.pNext = &h264_c;
-                                    break;
-                            }
-
-                            vcaps = {};
-                            vcaps.sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR;
-                            vcaps.pNext = &enc_c;
-                            if (pfn_get_caps(phys, &prof, &vcaps) != VK_SUCCESS) {
-                                return false;
-                            }
-                            if (out_supports_b) {
-                                switch (codec) {
-                                    case Codec::Av1:
-                                        *out_supports_b = (av1_c.maxBidirectionalCompoundReferenceCount > 0 &&
-                                                           av1_c.maxBidirectionalCompoundGroup1ReferenceCount > 0 &&
-                                                           av1_c.maxBidirectionalCompoundGroup2ReferenceCount > 0);
-                                        break;
-                                    case Codec::Hevc:
-                                        *out_supports_b = (h265_c.maxBPictureL0ReferenceCount > 0 &&
-                                                           h265_c.maxL1ReferenceCount > 0);
-                                        break;
-                                    case Codec::H264:
-                                        *out_supports_b = (h264_c.maxBPictureL0ReferenceCount > 0 &&
-                                                           h264_c.maxL1ReferenceCount > 0);
-                                        break;
-                                }
-                            }
-                            return true;
-                        };
-
-                        VkVideoCapabilitiesKHR vcaps8{};
-                        VkVideoEncodeCapabilitiesKHR enc_c8{};
-                        bool supports_b = false;
-                        if (query_profile(VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR, vcaps8, enc_c8, &supports_b)) {
-                            if (enc_c8.maxQualityLevels > 0) {
-                                dst.max_quality_levels = enc_c8.maxQualityLevels;
-                            }
-                            dst.max_coded_width = vcaps8.maxCodedExtent.width;
-                            dst.max_coded_height = vcaps8.maxCodedExtent.height;
-                            dst.max_hw_bitrate = enc_c8.maxBitrate;
-                            dst.supports_b_frames = supports_b;
-                            if (enc_c8.rateControlModes != 0) {
-                                dst.supports_vbr = (enc_c8.rateControlModes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR) != 0;
-                                dst.supports_cbr = (enc_c8.rateControlModes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR) != 0;
-                                dst.supports_cqp = (enc_c8.rateControlModes &
-                                    (VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR |
-                                     VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DEFAULT_KHR)) != 0;
-                            }
-                        }
-
-                        // Probe actual 10-bit P010 hardware support for this codec
-                        VkVideoCapabilitiesKHR vcaps10{};
-                        VkVideoEncodeCapabilitiesKHR enc_c10{};
-                        dst.supports_10bit = query_profile(VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR, vcaps10, enc_c10);
-                    };
-
-                    probe_codec(Codec::Av1, out.av1);
-                    probe_codec(Codec::Hevc, out.hevc);
-                    probe_codec(Codec::H264, out.h264);
-                }
-            }
+            auto pfn_get_caps = reinterpret_cast<PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR>(
+                vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR"));
+            out = probe_physical_device_encode_support(
+                phys, vkGetPhysicalDeviceProperties, vkEnumerateDeviceExtensionProperties, pfn_get_caps);
         }
     }
 
     vkDestroyInstance(inst, nullptr);
     return out;
+}
+
+GpuEncodeSupport probe_gpu_encode_support(AVBufferRef *hw_device_ref) {
+    if (!hw_device_ref || !hw_device_ref->data) return {};
+    auto *hwdev = reinterpret_cast<AVHWDeviceContext *>(hw_device_ref->data);
+    auto *vkctx = reinterpret_cast<AVVulkanDeviceContext *>(hwdev->hwctx);
+    if (!vkctx || !vkctx->inst || !vkctx->phys_dev || !vkctx->get_proc_addr) return {};
+    auto pfn_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+        vkctx->get_proc_addr(vkctx->inst, "vkGetPhysicalDeviceProperties"));
+    auto pfn_enum = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+        vkctx->get_proc_addr(vkctx->inst, "vkEnumerateDeviceExtensionProperties"));
+    auto pfn_caps = reinterpret_cast<PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR>(
+        vkctx->get_proc_addr(vkctx->inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR"));
+    return probe_physical_device_encode_support(vkctx->phys_dev, pfn_props, pfn_enum, pfn_caps);
 }
 
 struct VulkanCompute::Impl {
@@ -617,6 +669,10 @@ struct VulkanCompute::Impl {
             pfn_get_img_mem_req2(compute_dev, &rinfo, &mreq);
             int midx = find_memory_type(mreq.memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             if (midx < 0) midx = find_memory_type(mreq.memoryRequirements.memoryTypeBits, 0);
+            if (midx < 0) {
+                destroy_lut_tex(tex);
+                return std::unexpected("No compatible memory type for CRTC LUT texture");
+            }
             VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mreq.memoryRequirements.size, static_cast<uint32_t>(midx)};
             if (pfn_alloc_mem(compute_dev, &mai, nullptr, &tex.mem) != VK_SUCCESS) {
                 destroy_lut_tex(tex);
@@ -652,6 +708,10 @@ struct VulkanCompute::Impl {
         pfn_get_buf_mem_req(compute_dev, st_buf, &sreq);
         int smidx = find_memory_type(sreq.memoryTypeBits,
                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (smidx < 0) {
+            pfn_destroy_buf(compute_dev, st_buf, nullptr);
+            return std::unexpected("No host-coherent memory type for CRTC LUT staging buffer");
+        }
         VkMemoryAllocateInfo smai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, sreq.size, static_cast<uint32_t>(smidx)};
         void *mapped = nullptr;
         if (pfn_alloc_mem(compute_dev, &smai, nullptr, &st_mem) != VK_SUCCESS ||
@@ -696,11 +756,16 @@ struct VulkanCompute::Impl {
 
         VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, sl.cmd, 0};
         VkSubmitInfo2 si2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbsi, 0, nullptr};
-        pfn_queue_submit2(compute_queue, 1, &si2, sl.fence);
-        pfn_wait_fences(compute_dev, 1, &sl.fence, VK_TRUE, UINT64_MAX);
+        VkResult sub_r = pfn_queue_submit2(compute_queue, 1, &si2, sl.fence);
+        if (sub_r == VK_SUCCESS) {
+            sub_r = pfn_wait_fences(compute_dev, 1, &sl.fence, VK_TRUE, UINT64_MAX);
+        }
 
         pfn_destroy_buf(compute_dev, st_buf, nullptr);
         pfn_free_mem(compute_dev, st_mem, nullptr);
+        if (sub_r != VK_SUCCESS) {
+            return std::unexpected("Failed to submit/wait CRTC LUT upload");
+        }
         return {};
     }
 
@@ -721,6 +786,9 @@ struct VulkanCompute::Impl {
         pfn_get_buf_mem_req(compute_dev, crtc_ubo_buf, &mreq);
         int midx = find_memory_type(mreq.memoryTypeBits,
                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (midx < 0) {
+            return std::unexpected("No host-coherent memory type for CRTC color UBO");
+        }
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mreq.size, static_cast<uint32_t>(midx)};
         if (pfn_alloc_mem(compute_dev, &mai, nullptr, &crtc_ubo_mem) != VK_SUCCESS ||
             pfn_bind_buf_mem(compute_dev, crtc_ubo_buf, crtc_ubo_mem, 0) != VK_SUCCESS) {
@@ -891,6 +959,9 @@ struct VulkanCompute::Impl {
         pfn_get_img_mem_req2(compute_dev, &rinfo, &mreq);
         int midx = find_memory_type(mreq.memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         if (midx < 0) midx = find_memory_type(mreq.memoryRequirements.memoryTypeBits, 0);
+        if (midx < 0) {
+            return std::unexpected("No compatible memory type for dummy cursor image");
+        }
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mreq.memoryRequirements.size, static_cast<uint32_t>(midx)};
         if (pfn_alloc_mem(compute_dev, &mai, nullptr, &dummy_cursor.mem[0]) != VK_SUCCESS) {
             return std::unexpected("Failed to allocate dummy cursor memory");
@@ -929,8 +1000,10 @@ struct VulkanCompute::Impl {
         pfn_end_cb(sl.cmd);
         VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, sl.cmd, 0};
         VkSubmitInfo2 si2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbsi, 0, nullptr};
-        pfn_queue_submit2(compute_queue, 1, &si2, sl.fence);
-        pfn_wait_fences(compute_dev, 1, &sl.fence, VK_TRUE, UINT64_MAX);
+        if (pfn_queue_submit2(compute_queue, 1, &si2, sl.fence) != VK_SUCCESS ||
+            pfn_wait_fences(compute_dev, 1, &sl.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+            return std::unexpected("Failed to transition dummy cursor image");
+        }
         return {};
     }
 
@@ -960,6 +1033,9 @@ struct VulkanCompute::Impl {
         }
 
         pfn_ff_get_mem_fd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(pfn_get_dev_proc(vkctx->act_dev, "vkGetMemoryFdKHR"));
+        if (!pfn_ff_get_mem_fd) {
+            return std::unexpected("FFmpeg Vulkan device does not expose vkGetMemoryFdKHR");
+        }
         pfn_ff_get_sem_val = reinterpret_cast<PFN_vkGetSemaphoreCounterValue>(pfn_get_dev_proc(vkctx->act_dev, "vkGetSemaphoreCounterValue"));
         pfn_ff_wait_sems = reinterpret_cast<PFN_vkWaitSemaphores>(pfn_get_dev_proc(vkctx->act_dev, "vkWaitSemaphores"));
 
@@ -1245,6 +1321,7 @@ struct VulkanCompute::Impl {
             if (auto r = precompile(false, 2u); !r) return r;  // Scaled 10-bit PQ
             if (auto r = precompile(false, 3u); !r) return r;  // Scaled CRTC full texture fallback -> HDR10 PQ
             if (cfg.sharpen <= 0.001f) {
+                if (auto r = precompile(true, 6u); !r) return r;   // 1:1 8-bit CRTC fast LDS mono lerp -> HDR10 PQ
                 if (auto r = precompile(false, 6u); !r) return r;  // Scaled CRTC fast LDS mono lerp -> HDR10 PQ
             }
         } else {
@@ -1411,7 +1488,8 @@ struct VulkanCompute::Impl {
         const bool src_linear = (src_mode == 1u);
         const bool src_pq = (src_mode == 2u);
         const uint32_t crtc_lut_mode = (src_mode >= 3u) ? (src_mode - 2u) : 0u;
-        const bool use_scrgb_mat = hdr_pq && src_linear;
+        // Both linear FP16 scRGB (src_mode=1) and forced-PQ 8-bit sRGB (src_mode=0) need BT.709 -> BT.2020
+        const bool use_scrgb_mat = hdr_pq && (src_mode == 0u || src_mode == 1u);
         const bool eff_convert_gamut = hdr_pq ? use_scrgb_mat : convert_gamut;
         const auto &eff_gm = use_scrgb_mat ? scrgb_to_bt2020_matrix : gamut_matrix;
 
@@ -1480,6 +1558,12 @@ struct VulkanCompute::Impl {
         }
 
         const uint32_t num_planes = std::clamp<uint32_t>(surf.num_planes, 1u, 4u);
+        // For legacy no-modifier FBs with explicit stride/offset, prefer DRM_FORMAT_MOD_LINEAR
+        // explicit layout so rowPitch and offset are honored; fall back to VK_IMAGE_TILING_LINEAR.
+        const bool try_explicit_linear = !surf.has_modifier && surf.planes[0].stride > 0;
+        bool use_mod_tiling = surf.has_modifier || try_explicit_linear;
+        const uint64_t eff_modifier = surf.has_modifier ? surf.drm_modifier : DRM_FORMAT_MOD_LINEAR;
+
         bool disjoint = false;
         if (surf.has_modifier && num_planes > 1) {
             for (uint32_t i = 1; i < num_planes; ++i) {
@@ -1502,22 +1586,26 @@ struct VulkanCompute::Impl {
 
         VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info{};
         mod_info.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
-        mod_info.drmFormatModifier = surf.drm_modifier;
-        mod_info.drmFormatModifierPlaneCount = num_planes;
+        mod_info.drmFormatModifier = eff_modifier;
+        mod_info.drmFormatModifierPlaneCount = surf.has_modifier ? num_planes : 1u;
         mod_info.pPlaneLayouts = layouts.data();
 
-        bool allow_srgb_view = supports_srgb_sampling(fm->srgb_format, surf.has_modifier, surf.drm_modifier);
+        bool allow_srgb_view = supports_srgb_sampling(fm->srgb_format, use_mod_tiling, eff_modifier);
         const std::array<VkFormat, 2> view_fmts = {fm->vk_format, fm->srgb_format};
         VkImageFormatListCreateInfo fmt_list{
             VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, nullptr,
             static_cast<uint32_t>(view_fmts.size()), view_fmts.data()};
 
-        if (surf.has_modifier) {
-            ext_img.pNext = &mod_info;
-            if (allow_srgb_view) mod_info.pNext = &fmt_list;
-        } else if (allow_srgb_view) {
-            ext_img.pNext = &fmt_list;
-        }
+        auto wire_pnext = [&]() {
+            mod_info.pNext = nullptr;
+            if (use_mod_tiling) {
+                ext_img.pNext = &mod_info;
+                if (allow_srgb_view) mod_info.pNext = &fmt_list;
+            } else {
+                ext_img.pNext = allow_srgb_view ? static_cast<void *>(&fmt_list) : nullptr;
+            }
+        };
+        wire_pnext();
 
         VkImageCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -1530,7 +1618,7 @@ struct VulkanCompute::Impl {
         ici.mipLevels = 1;
         ici.arrayLayers = 1;
         ici.samples = VK_SAMPLE_COUNT_1_BIT;
-        ici.tiling = surf.has_modifier ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_LINEAR;
+        ici.tiling = use_mod_tiling ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_LINEAR;
         ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
         ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
@@ -1541,19 +1629,47 @@ struct VulkanCompute::Impl {
         out.drm_fourcc = surf.drm_fourcc;
         out.modifier = surf.drm_modifier;
         out.has_modifier = surf.has_modifier;
+        out.num_planes = num_planes;
+        for (uint32_t i = 0; i < num_planes; ++i) {
+            out.plane_offsets[i] = surf.planes[i].offset;
+            out.plane_strides[i] = surf.planes[i].stride;
+            if (i == 0) {
+                out.plane_inodes[i] = surf.inode_key;
+            } else if (surf.planes[i].fd == surf.planes[0].fd) {
+                out.plane_inodes[i] = surf.inode_key;
+            } else if (surf.planes[i].fd >= 0) {
+                struct stat pst{};
+                out.plane_inodes[i] = (::fstat(surf.planes[i].fd, &pst) == 0)
+                    ? static_cast<uint64_t>(pst.st_ino)
+                    : 0u;
+            }
+        }
 
         if (pfn_create_image(compute_dev, &ici, nullptr, &out.image) != VK_SUCCESS) {
+            bool created = false;
             if (allow_srgb_view) {
                 // Retry without mutable _SRGB view if a driver/modifier rejects MUTABLE_FORMAT
                 allow_srgb_view = false;
                 ici.flags = disjoint ? static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_DISJOINT_BIT) : VkImageCreateFlags{0};
-                mod_info.pNext = nullptr;
-                ext_img.pNext = surf.has_modifier ? static_cast<void *>(&mod_info) : nullptr;
-                if (pfn_create_image(compute_dev, &ici, nullptr, &out.image) != VK_SUCCESS) {
-                    return std::unexpected(std::format("vkCreateImage failed for KMS DMA-BUF {}x{} mod=0x{:x}",
-                                                       surf.width, surf.height, surf.drm_modifier));
+                wire_pnext();
+                created = (pfn_create_image(compute_dev, &ici, nullptr, &out.image) == VK_SUCCESS);
+            }
+            if (!created && try_explicit_linear && use_mod_tiling) {
+                // Fall back from DRM_FORMAT_MOD_LINEAR to VK_IMAGE_TILING_LINEAR
+                use_mod_tiling = false;
+                allow_srgb_view = supports_srgb_sampling(fm->srgb_format, false, DRM_FORMAT_MOD_INVALID);
+                ici.tiling = VK_IMAGE_TILING_LINEAR;
+                ici.flags = allow_srgb_view ? static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) : VkImageCreateFlags{0};
+                wire_pnext();
+                created = (pfn_create_image(compute_dev, &ici, nullptr, &out.image) == VK_SUCCESS);
+                if (!created && allow_srgb_view) {
+                    allow_srgb_view = false;
+                    ici.flags = 0;
+                    wire_pnext();
+                    created = (pfn_create_image(compute_dev, &ici, nullptr, &out.image) == VK_SUCCESS);
                 }
-            } else {
+            }
+            if (!created) {
                 return std::unexpected(std::format("vkCreateImage failed for KMS DMA-BUF {}x{} mod=0x{:x}",
                                                    surf.width, surf.height, surf.drm_modifier));
             }
@@ -1587,15 +1703,16 @@ struct VulkanCompute::Impl {
                 return std::unexpected("No compatible memory type for KMS DMA-BUF import");
             }
 
+            const VkDeviceSize bind_offset = use_mod_tiling ? 0u : static_cast<VkDeviceSize>(surf.planes[0].offset);
             VkImportMemoryFdInfoKHR imp_fd{VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, nullptr,
                                            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dup_fd};
             VkMemoryDedicatedAllocateInfo ded_alloc{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, out.image, VK_NULL_HANDLE};
-            if (ded_req.prefersDedicatedAllocation || ded_req.requiresDedicatedAllocation) {
+            if (bind_offset == 0 && (ded_req.prefersDedicatedAllocation || ded_req.requiresDedicatedAllocation)) {
                 imp_fd.pNext = &ded_alloc;
             }
 
             VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp_fd,
-                                     std::max<VkDeviceSize>(mem_req.memoryRequirements.size, surf.planes[0].size),
+                                     mem_req.memoryRequirements.size + bind_offset,
                                      static_cast<uint32_t>(mem_idx)};
             if (pfn_alloc_mem(compute_dev, &mai, nullptr, &out.mem[0]) != VK_SUCCESS) {
                 ::close(dup_fd);
@@ -1604,7 +1721,7 @@ struct VulkanCompute::Impl {
             }
             out.num_mems = 1;
 
-            VkBindImageMemoryInfo bimi{VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, nullptr, out.image, out.mem[0], 0};
+            VkBindImageMemoryInfo bimi{VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, nullptr, out.image, out.mem[0], bind_offset};
             if (pfn_bind_image_mem2(compute_dev, 1, &bimi) != VK_SUCCESS) {
                 destroy_src_image(out);
                 return std::unexpected("vkBindImageMemory2 failed on KMS DMA-BUF");
@@ -1661,7 +1778,7 @@ struct VulkanCompute::Impl {
                     VkImportMemoryFdInfoKHR imp_fd{VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, nullptr,
                                                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dup_fd};
                     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp_fd,
-                                             std::max<VkDeviceSize>(mem_req.memoryRequirements.size, surf.planes[p].size),
+                                             mem_req.memoryRequirements.size,
                                              static_cast<uint32_t>(mem_idx)};
                     if (pfn_alloc_mem(compute_dev, &mai, nullptr, &chosen_mem) != VK_SUCCESS) {
                         ::close(dup_fd);
@@ -1711,13 +1828,35 @@ struct VulkanCompute::Impl {
     }
 
     std::expected<SrcBinding, std::string> get_or_import_surface(const KmsSurface &surf) {
+        const uint32_t num_planes = std::clamp<uint32_t>(surf.num_planes, 1u, 4u);
+        auto planes_match = [&](const CachedSrcImage &c) -> bool {
+            if (c.num_planes != num_planes) return false;
+            for (uint32_t p = 0; p < num_planes; ++p) {
+                if (c.plane_offsets[p] != surf.planes[p].offset ||
+                    c.plane_strides[p] != surf.planes[p].stride) {
+                    return false;
+                }
+                if (p > 0) {
+                    uint64_t ino = surf.inode_key;
+                    if (surf.planes[p].fd != surf.planes[0].fd) {
+                        struct stat pst{};
+                        ino = (surf.planes[p].fd >= 0 && ::fstat(surf.planes[p].fd, &pst) == 0)
+                            ? static_cast<uint64_t>(pst.st_ino)
+                            : 0u;
+                    }
+                    if (c.plane_inodes[p] != ino) return false;
+                }
+            }
+            return true;
+        };
+
         // Flat MRU search: steady-state triple-buffered scanout hits index 0..2 in L1 cache
         for (size_t i = 0; i < src_cache.size(); ++i) {
             if (src_cache[i].inode_key == surf.inode_key) {
                 auto &c = src_cache[i];
                 if (c.width == surf.width && c.height == surf.height &&
                     c.drm_fourcc == surf.drm_fourcc && c.modifier == surf.drm_modifier &&
-                    c.has_modifier == surf.has_modifier) {
+                    c.has_modifier == surf.has_modifier && planes_match(c)) {
                     c.last_used_frame = frame_seq;
                     if (i > 0) {
                         CachedSrcImage tmp = c;
@@ -1725,6 +1864,10 @@ struct VulkanCompute::Impl {
                         src_cache[0] = tmp;
                     }
                     return SrcBinding{src_cache[0].image, src_cache[0].view, src_cache[0].srgb_view, src_cache[0].is_linear_fp16};
+                }
+                // Guard against in-flight async slots before destroying a mismatched cached surface
+                if ((frame_seq - c.last_used_frame) <= slots.size()) {
+                    pfn_device_wait_idle(compute_dev);
                 }
                 destroy_src_image(c);
                 src_cache.erase(src_cache.begin() + static_cast<ptrdiff_t>(i));
@@ -1757,7 +1900,21 @@ struct VulkanCompute::Impl {
 
         const bool disjoint_planes = (vkf->mem[1] != VK_NULL_HANDLE && vkf->mem[1] != vkf->mem[0]);
 
-        VkExternalMemoryImageCreateInfo ext_img{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr,
+        const bool is_p010 = (cfg.pixfmt == PixelFormat::P010);
+        const std::array<VkFormat, 3> dst_view_fmts = is_p010
+            ? std::array<VkFormat, 3>{
+                  VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+                  VK_FORMAT_R16_UNORM,
+                  VK_FORMAT_R16G16_UNORM}
+            : std::array<VkFormat, 3>{
+                  VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                  VK_FORMAT_R8_UNORM,
+                  VK_FORMAT_R8G8_UNORM};
+        VkImageFormatListCreateInfo dst_fmt_list{
+            VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, nullptr,
+            static_cast<uint32_t>(dst_view_fmts.size()), dst_view_fmts.data()};
+
+        VkExternalMemoryImageCreateInfo ext_img{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, &dst_fmt_list,
                                                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
         VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -1778,9 +1935,7 @@ struct VulkanCompute::Impl {
         ici.pNext = &ext_img;
         ici.flags = create_flags;
         ici.imageType = VK_IMAGE_TYPE_2D;
-        ici.format = (cfg.pixfmt == PixelFormat::P010)
-            ? VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
-            : VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+        ici.format = dst_view_fmts[0];
         ici.extent = {out_width, out_height, 1};
         ici.mipLevels = 1;
         ici.arrayLayers = 1;
@@ -1820,6 +1975,11 @@ struct VulkanCompute::Impl {
 
             int midx = find_memory_type(mreq.memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             if (midx < 0) midx = find_memory_type(mreq.memoryRequirements.memoryTypeBits, 0);
+            if (midx < 0) {
+                ::close(mem_fd);
+                destroy_dst_alias(da);
+                return std::unexpected("No compatible memory type for aliased AVVkFrame");
+            }
 
             VkImportMemoryFdInfoKHR imp_fd{VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, nullptr,
                                            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, mem_fd};
@@ -1853,18 +2013,24 @@ struct VulkanCompute::Impl {
             return std::unexpected("Failed to bind aliased AVVkFrame memory on compute_dev");
         }
 
+        // Restrict storage image view usage strictly to STORAGE_BIT (avoids inheriting
+        // VIDEO_ENCODE_SRC_BIT_KHR onto single-plane views; satisfies VUID-VkImageViewCreateInfo-image-08336)
+        // and use exact R16_UNORM / R16G16_UNORM for P010 to match shader r16/rg16 format exactly.
+        VkImageViewUsageCreateInfo view_usage{
+            VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr, VK_IMAGE_USAGE_STORAGE_BIT};
         VkImageViewCreateInfo ivci{};
         ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ivci.pNext = &view_usage;
         ivci.image = da.image;
         ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        ivci.format = (cfg.pixfmt == PixelFormat::P010) ? VK_FORMAT_R10X6_UNORM_PACK16 : VK_FORMAT_R8_UNORM;
+        ivci.format = dst_view_fmts[1];
         ivci.subresourceRange = {VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 1, 0, 1};
         if (pfn_create_img_view(compute_dev, &ivci, nullptr, &da.y_view) != VK_SUCCESS) {
             destroy_dst_alias(da);
             return std::unexpected("Failed to create Y plane image view on aliased AVVkFrame");
         }
 
-        ivci.format = (cfg.pixfmt == PixelFormat::P010) ? VK_FORMAT_R10X6G10X6_UNORM_2PACK16 : VK_FORMAT_R8G8_UNORM;
+        ivci.format = dst_view_fmts[2];
         ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT;
         if (pfn_create_img_view(compute_dev, &ivci, nullptr, &da.uv_view) != VK_SUCCESS) {
             destroy_dst_alias(da);
@@ -2074,7 +2240,8 @@ std::expected<VulkanCompute::SubmittedFrame, std::string> VulkanCompute::submit_
 
     SrcBinding cur_img{impl_->dummy_cursor.image, impl_->dummy_cursor.view, VK_NULL_HANDLE, false};
     bool has_cursor = false;
-    if (kf.cursor.visible && kf.cursor.surface.num_planes > 0) {
+    if (kf.cursor.visible && kf.cursor.surface.num_planes > 0 &&
+        kf.cursor.width > 0 && kf.cursor.height > 0) {
         auto cur_res = impl_->get_or_import_surface(kf.cursor.surface);
         if (cur_res) {
             cur_img = *cur_res;
@@ -2148,7 +2315,9 @@ std::expected<VulkanCompute::SubmittedFrame, std::string> VulkanCompute::submit_
                 src_mode = 3u;
             }
         } else {
-            src_mode = src.is_linear_fp16 ? 1u : 2u;
+            // FP16 linear scRGB -> mode 1; 10-bit direct-scanout PQ -> mode 2; 8-bit SDR forced to PQ -> mode 0
+            src_mode = src.is_linear_fp16 ? 1u
+                     : (is_10bit_unorm_fourcc(kf.primary.drm_fourcc) ? 2u : 0u);
         }
         active_src_view = src.view;
     } else {
@@ -2240,6 +2409,7 @@ std::expected<VulkanCompute::SubmittedFrame, std::string> VulkanCompute::submit_
     {
         auto &b = pre_barriers[nb_pre++];
         b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         b.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
         b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -2436,6 +2606,12 @@ std::expected<VulkanCompute::SubmittedFrame, std::string> VulkanCompute::submit_
 
     sl.in_use.store(true, std::memory_order_release);
 
+    // Inform FFmpeg that compute_dev left the aliased AVVkFrame in VK_IMAGE_LAYOUT_GENERAL
+    // so FFmpeg never transitions from VK_IMAGE_LAYOUT_UNDEFINED (which could discard contents
+    // on drivers with compression like ANV CCS / NVIDIA DCC) or stale VIDEO_ENCODE_SRC_KHR.
+    vkf->layout[0] = VK_IMAGE_LAYOUT_GENERAL;
+    vkf->access[0] = 0;
+
     const bool use_bt2020 = (impl_->cfg.color_space == ColorSpace::Bt2020) || impl_->hdr_pq;
     dst_frame->color_range = (impl_->cfg.color_range == ColorRange::Full && !impl_->hdr_pq)
         ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
@@ -2579,6 +2755,10 @@ std::expected<VulkanCompute::TestDmaBuf, std::string> VulkanCompute::create_test
 
     int midx = impl_->find_memory_type(mreq.memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (midx < 0) midx = impl_->find_memory_type(mreq.memoryRequirements.memoryTypeBits, 0);
+    if (midx < 0) {
+        destroy_test_dmabuf(out);
+        return std::unexpected("create_test_dmabuf: no compatible device memory type");
+    }
 
     VkMemoryDedicatedAllocateInfo ded_ai{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, out.img, VK_NULL_HANDLE};
     VkExportMemoryAllocateInfo exp_ai{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &ded_ai,
@@ -2612,15 +2792,28 @@ std::expected<VulkanCompute::TestDmaBuf, std::string> VulkanCompute::create_test
     VkDeviceMemory st_mem = VK_NULL_HANDLE;
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, buf_bytes,
                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-    impl_->pfn_create_buf(impl_->compute_dev, &bci, nullptr, &st_buf);
+    if (impl_->pfn_create_buf(impl_->compute_dev, &bci, nullptr, &st_buf) != VK_SUCCESS) {
+        destroy_test_dmabuf(out);
+        return std::unexpected("create_test_dmabuf: staging vkCreateBuffer failed");
+    }
     VkMemoryRequirements sreq{};
     impl_->pfn_get_buf_mem_req(impl_->compute_dev, st_buf, &sreq);
     int smidx = impl_->find_memory_type(sreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (smidx < 0) {
+        impl_->pfn_destroy_buf(impl_->compute_dev, st_buf, nullptr);
+        destroy_test_dmabuf(out);
+        return std::unexpected("create_test_dmabuf: no host-coherent memory type");
+    }
     VkMemoryAllocateInfo smai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, sreq.size, static_cast<uint32_t>(smidx)};
     void *mapped = nullptr;
-    impl_->pfn_alloc_mem(impl_->compute_dev, &smai, nullptr, &st_mem);
-    impl_->pfn_bind_buf_mem(impl_->compute_dev, st_buf, st_mem, 0);
-    impl_->pfn_map_mem(impl_->compute_dev, st_mem, 0, buf_bytes, 0, &mapped);
+    if (impl_->pfn_alloc_mem(impl_->compute_dev, &smai, nullptr, &st_mem) != VK_SUCCESS ||
+        impl_->pfn_bind_buf_mem(impl_->compute_dev, st_buf, st_mem, 0) != VK_SUCCESS ||
+        impl_->pfn_map_mem(impl_->compute_dev, st_mem, 0, buf_bytes, 0, &mapped) != VK_SUCCESS) {
+        if (st_buf) impl_->pfn_destroy_buf(impl_->compute_dev, st_buf, nullptr);
+        if (st_mem) impl_->pfn_free_mem(impl_->compute_dev, st_mem, nullptr);
+        destroy_test_dmabuf(out);
+        return std::unexpected("create_test_dmabuf: failed to map staging buffer");
+    }
 
     if (is_fp16) {
         // Fill linear scRGB FP16 pattern: R=0.5 (0x3800), G=0.25 (0x3400), B=0.125 (0x3000), A=1.0 (0x3C00)
@@ -2709,11 +2902,17 @@ std::expected<VulkanCompute::TestDmaBuf, std::string> VulkanCompute::create_test
 
     VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, sl.cmd, 0};
     VkSubmitInfo2 si2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbsi, 0, nullptr};
-    impl_->pfn_queue_submit2(impl_->compute_queue, 1, &si2, sl.fence);
-    impl_->pfn_wait_fences(impl_->compute_dev, 1, &sl.fence, VK_TRUE, UINT64_MAX);
+    VkResult up_res = impl_->pfn_queue_submit2(impl_->compute_queue, 1, &si2, sl.fence);
+    if (up_res == VK_SUCCESS) {
+        up_res = impl_->pfn_wait_fences(impl_->compute_dev, 1, &sl.fence, VK_TRUE, UINT64_MAX);
+    }
 
     impl_->pfn_destroy_buf(impl_->compute_dev, st_buf, nullptr);
     impl_->pfn_free_mem(impl_->compute_dev, st_mem, nullptr);
+    if (up_res != VK_SUCCESS) {
+        destroy_test_dmabuf(out);
+        return std::unexpected("create_test_dmabuf: upload submit/wait failed");
+    }
 
     VkMemoryGetFdInfoKHR gfdi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, nullptr, out.mem, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
     if (impl_->pfn_get_mem_fd(impl_->compute_dev, &gfdi, &out.fd) != VK_SUCCESS) {

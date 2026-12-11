@@ -235,7 +235,7 @@ bool prompt_mic_device(std::istream &in, std::ostream &out, std::string &mic_dev
         while (true) {
             if (!prompt_line(in, out, "   Microphone [1]: ", ans)) return false;
             if (ans.empty() || ans == "1") {
-                mic_device_out = "default";
+                mic_device_out.clear();
                 return true;
             }
             size_t n = 0;
@@ -256,7 +256,7 @@ bool prompt_mic_device(std::istream &in, std::ostream &out, std::string &mic_dev
         }
     }
     out << "   (Using system default microphone — no PipeWire source list available)\n";
-    mic_device_out = "default";
+    mic_device_out.clear();
     return true;
 }
 
@@ -377,6 +377,25 @@ bool prompt_output_file(std::istream &in, std::ostream &out, Config &cfg) {
     }
 }
 
+std::string shell_quote(std::string_view s) {
+    bool safe = !s.empty();
+    for (char c : s) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (!(std::isalnum(uc) || c == '/' || c == '.' || c == '_' || c == '-' || c == '+' || c == ':' || c == '=' || c == '~')) {
+            safe = false;
+            break;
+        }
+    }
+    if (safe) return std::string(s);
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "'\\''";
+        else out.push_back(c);
+    }
+    out.push_back('\'');
+    return out;
+}
+
 std::string format_equiv_cli(const Config &cfg, const char *prog_name) {
     std::string cmd = prog_name ? prog_name : "vkcap";
     if (!cfg.display.empty()) cmd += std::format(" -D {}", cfg.display);
@@ -394,7 +413,7 @@ std::string format_equiv_cli(const Config &cfg, const char *prog_name) {
         } else if (cfg.rc == RateControl::Cbr && cfg.bitrate > 0) {
             cmd += std::format(" --rc cbr -b {}k", cfg.bitrate / 1000);
         }
-        if (cfg.quality >= 0 && cfg.quality != 1) cmd += std::format(" --quality {}", cfg.quality);
+        if (cfg.quality >= 0) cmd += std::format(" --quality {}", cfg.quality);
         if (cfg.tune == Tune::Default) cmd += " --tune default";
         else if (cfg.tune == Tune::Ll) cmd += " --tune ll";
         else if (cfg.tune == Tune::Ull) cmd += " --tune ull";
@@ -449,7 +468,7 @@ std::string format_equiv_cli(const Config &cfg, const char *prog_name) {
         else if (std::abs(cfg.system_volume_pct - 100.0) > 0.5) cmd += std::format(" --system-volume {:.0f}%", cfg.system_volume_pct);
         if (cfg.capture_mic) {
             if (cfg.mic_device.empty() || cfg.mic_device == "default") cmd += " --mic";
-            else cmd += std::format(" --mic={}", cfg.mic_device);
+            else cmd += std::format(" --mic={}", shell_quote(cfg.mic_device));
             if (std::abs(cfg.mic_volume_pct - 100.0) > 0.5) cmd += std::format(" --mic-volume {:.0f}%", cfg.mic_volume_pct);
         }
         if (cfg.audio_codec == AudioCodec::Aac) cmd += " --audio-codec aac";
@@ -465,7 +484,7 @@ std::string format_equiv_cli(const Config &cfg, const char *prog_name) {
     if (!cfg.capture_cursor) cmd += " --no-cursor";
     if (cfg.replay_seconds > 0) cmd += std::format(" --instant-replay {}", cfg.replay_seconds);
     if (cfg.duration_sec > 0.0) cmd += std::format(" -d {}", cfg.duration_sec);
-    cmd += std::format(" -o {}", cfg.output_path);
+    cmd += std::format(" -o {}", shell_quote(cfg.output_path));
     return cmd;
 }
 
@@ -490,7 +509,21 @@ std::expected<bool, std::string> run_interactive_setup(
             return false;
         }
         if (use_saved) {
+            // Preserve explicit CLI overrides passed alongside `-i` (e.g. `-i --instant-replay`, `-i -v`, `-i -o`, `-i -d`)
+            const uint32_t cli_replay = cfg.replay_seconds;
+            const bool cli_verbose = cfg.verbose;
+            const double cli_dur = cfg.duration_sec;
+            const bool cli_out_explicit = cfg.output_explicit;
+            const std::string cli_out = cfg.output_path;
             cfg = saved;
+            cfg.from_saved_defaults = true;
+            if (cli_replay > 0) cfg.replay_seconds = cli_replay;
+            if (cli_verbose) cfg.verbose = true;
+            if (cli_dur > 0.0) cfg.duration_sec = cli_dur;
+            if (cli_out_explicit) {
+                cfg.output_path = cli_out;
+                cfg.output_explicit = true;
+            }
             out << '\n';
             return true;
         }
@@ -566,11 +599,20 @@ std::expected<bool, std::string> run_interactive_setup(
             cfg.hdr = HdrMode::Off;
         }
 
-        const auto profiles = describe_profiles(target);
+        // Filter target codecs to 10-bit capable encoders when HDR10 is chosen so profile
+        // descriptions, QP/bitrate scaling, and scaled-resolution re-adaptation use the exact HDR codec.
+        ProfileTarget quick_target = target;
+        if (want_hdr) {
+            if (!quick_target.av1.supports_10bit) quick_target.av1.supported = false;
+            if (!quick_target.hevc.supports_10bit) quick_target.hevc.supported = false;
+            quick_target.h264.supported = false;
+        }
+
+        const auto profiles = describe_profiles(quick_target);
         out << std::format("Select recording profile (tailored for {}{}{}):\n",
-                           target.display_label,
-                           target.gpu_name.empty() ? "" : " | ",
-                           target.gpu_name);
+                           quick_target.display_label,
+                           quick_target.gpu_name.empty() ? "" : " | ",
+                           quick_target.gpu_name);
         for (size_t i = 0; i < profiles.size(); ++i) {
             out << std::format("   [{}] {:<15} {}\n       ({})\n",
                                i + 1, profiles[i].name, profiles[i].summary, profiles[i].details);
@@ -586,22 +628,19 @@ std::expected<bool, std::string> run_interactive_setup(
                 prof_idx = n - 1;
                 break;
             }
-            if (apply_profile(cfg, ans, target).has_value()) {
+            if (apply_profile(cfg, ans, quick_target).has_value()) {
                 prof_idx = profiles.size();
                 break;
             }
             out << std::format("   Please enter 1..{} or a profile name.\n", profiles.size());
         }
         if (prof_idx < profiles.size()) {
-            (void)apply_profile(cfg, profiles[prof_idx].name, target);
+            (void)apply_profile(cfg, profiles[prof_idx].name, quick_target);
         }
         auto enforce_quick_hdr = [&]() {
             if (!want_hdr) return;
             cfg.hdr = sel_disp.hdr_metadata.active ? HdrMode::Auto : HdrMode::Pq;
-            if (!target.caps_for(cfg.codec).supports_10bit) {
-                if (target.av1.supported && target.av1.supports_10bit) cfg.codec = Codec::Av1;
-                else if (target.hevc.supported && target.hevc.supports_10bit) cfg.codec = Codec::Hevc;
-            }
+            cfg.codec_explicit = true;
             const bool upgraded_to_p010 = (cfg.pixfmt != PixelFormat::P010);
             cfg.pixfmt = PixelFormat::P010;
             cfg.pixfmt_explicit = true;
@@ -611,7 +650,7 @@ std::expected<bool, std::string> run_interactive_setup(
             cfg.input_gamut = InputGamut::Srgb;
             if (upgraded_to_p010 && (cfg.rc == RateControl::Vbr || cfg.rc == RateControl::Cbr) && cfg.bitrate > 0) {
                 // Add 10-bit P010 bitrate headroom (+15%, rounded to 1 Mbps and capped to hardware ceiling)
-                const auto &cc = target.caps_for(cfg.codec);
+                const auto &cc = quick_target.caps_for(cfg.codec);
                 int64_t boosted = static_cast<int64_t>(std::llround((static_cast<double>(cfg.bitrate) * 1.15) / 1e6)) * 1'000'000LL;
                 if (cc.max_hw_bitrate > 0) {
                     boosted = std::min<int64_t>(boosted, static_cast<int64_t>(cc.max_hw_bitrate));
@@ -631,12 +670,12 @@ std::expected<bool, std::string> run_interactive_setup(
         out << "\nSession options (not set by profile):\n";
         if (!prompt_audio_section(in, out, cfg, false)) return false;
         if (!prompt_yes_no(in, out, "Capture hardware mouse cursor? [Y/n]: ", true, cfg.capture_cursor)) return false;
-        const auto &cc = target.caps_for(cfg.codec);
+        const auto &cc = quick_target.caps_for(cfg.codec);
         if (!prompt_resolution(in, out, sel_disp, cc.max_coded_width, cc.max_coded_height, cfg)) return false;
         if (!prompt_output_file(in, out, cfg)) return false;
         // If user chose a scaled resolution in Quick Setup, re-tailor the profile's bitrate to the scaled size
         if (cfg.out_width > 0 && cfg.out_height > 0 && !cfg.profile.empty()) {
-            ProfileTarget scaled_target = target;
+            ProfileTarget scaled_target = quick_target;
             scaled_target.width = cfg.out_width;
             scaled_target.height = cfg.out_height;
             Config re{};
@@ -747,7 +786,7 @@ std::expected<bool, std::string> run_interactive_setup(
                 if (ans.empty() || ans == "0") { cfg.duration_sec = 0.0; break; }
                 double sec = 0.0;
                 auto [p, ec] = std::from_chars(ans.data(), ans.data() + ans.size(), sec);
-                if (ec == std::errc() && p == ans.data() + ans.size() && sec >= 0.0) {
+                if (ec == std::errc() && p == ans.data() + ans.size() && std::isfinite(sec) && sec >= 0.0 && sec <= 1e8) {
                     cfg.duration_sec = sec;
                     break;
                 }

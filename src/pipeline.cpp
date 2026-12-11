@@ -6,6 +6,8 @@
 #include "video_encoder.hpp"
 #include "vulkan_compute.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <ctime>
@@ -101,25 +103,25 @@ public:
         return true;
     }
 
-    void close() {
-        std::vector<EncodedInput> leftover;
-        {
-            std::lock_guard lk(mtx_);
-            closed_ = true;
-            leftover.reserve(count_);
-            while (count_ > 0) {
-                leftover.push_back(ring_[head_]);
-                head_ = (head_ + 1) % capacity_;
-                --count_;
-            }
-        }
-        cv_.notify_all();
-        for (auto &item : leftover) {
+    ~EncodeFrameQueue() {
+        // Free any leftover frames if encode_thread exited early due to an error
+        while (count_ > 0) {
+            EncodedInput item = ring_[head_];
+            head_ = (head_ + 1) % capacity_;
+            --count_;
             if (vk_ && item.compute_slot != kNoComputeSlot) {
                 vk_->wait_slot(item.compute_slot);
             }
             av_frame_free(&item.frame);
         }
+    }
+
+    void close() {
+        {
+            std::lock_guard lk(mtx_);
+            closed_ = true;
+        }
+        cv_.notify_all();
     }
 
     uint64_t dropped() const {
@@ -140,6 +142,14 @@ private:
     uint64_t dropped_ = 0;
 };
 
+struct SignalTermiosState {
+    std::atomic<bool> active{false};
+    termios orig{};
+    termios raw{};
+};
+static_assert(std::atomic<bool>::is_always_lock_free, "SignalTermiosState::active must be lock-free");
+SignalTermiosState g_tty_state{};
+
 struct ScopedRawKeyReader {
     bool active = false;
     termios orig{};
@@ -150,16 +160,25 @@ struct ScopedRawKeyReader {
             raw.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO);
             raw.c_cc[VMIN] = 0;
             raw.c_cc[VTIME] = 0;
+            g_tty_state.orig = orig;
+            g_tty_state.raw = raw;
             if (::tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
+                g_tty_state.active.store(true, std::memory_order_release);
                 active = true;
             }
         }
     }
 
-    ~ScopedRawKeyReader() {
+    void restore() noexcept {
         if (active) {
+            g_tty_state.active.store(false, std::memory_order_release);
             ::tcsetattr(STDIN_FILENO, TCSANOW, &orig);
+            active = false;
         }
+    }
+
+    ~ScopedRawKeyReader() {
+        restore();
     }
 
     char poll_key() const noexcept {
@@ -174,6 +193,18 @@ struct ScopedRawKeyReader {
 };
 
 }  // namespace
+
+void restore_terminal_async_safe() noexcept {
+    if (g_tty_state.active.load(std::memory_order_acquire)) {
+        ::tcsetattr(STDIN_FILENO, TCSANOW, &g_tty_state.orig);
+    }
+}
+
+void reenable_terminal_async_safe() noexcept {
+    if (g_tty_state.active.load(std::memory_order_acquire)) {
+        ::tcsetattr(STDIN_FILENO, TCSANOW, &g_tty_state.raw);
+    }
+}
 
 std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, PipelineSignals &signals) {
     Config cfg = in_cfg;
@@ -243,7 +274,8 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
     }
 
     // Clamp or reject resolutions exceeding the selected codec's hardware maxCodedExtent.
-    const Codec planned_codec = cfg.codec_explicit ? cfg.codec
+    const bool codec_locked = cfg.codec_explicit || cfg.from_saved_defaults;
+    const Codec planned_codec = codec_locked ? cfg.codec
         : best_codec_for(target).value_or(cfg.codec);
     const auto &planned_caps = target.caps_for(planned_codec);
     if (gpu.probed &&
@@ -273,7 +305,7 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
     if (hdr_pq) {
         Codec eff_c = planned_codec;
         if (gpu.probed && !target.caps_for(eff_c).supports_10bit) {
-            if (!cfg.codec_explicit) {
+            if (!codec_locked) {
                 if (target.av1.supported && target.av1.supports_10bit) {
                     cfg.codec = Codec::Av1;
                     cfg.codec_explicit = true;
@@ -312,6 +344,17 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
         cfg.dither = false;
     }
 
+    const bool want_audio = cfg.audio && (cfg.capture_system_audio || cfg.capture_mic);
+    if (auto compat = check_container_compatibility(cfg.output_path, cfg.codec, want_audio, cfg.audio_codec)) {
+        std::string lo_out = cfg.output_path;
+        std::transform(lo_out.begin(), lo_out.end(), lo_out.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if ((lo_out.ends_with(".webm") || lo_out.ends_with(".ivf")) && cfg.codec != Codec::Av1) {
+            return std::unexpected(*compat);
+        }
+        std::cerr << "[vkcap] Note: " << *compat << '\n';
+    }
+
     auto vk_res = VulkanCompute::create(cfg, gamut.enabled && !hdr_pq, gamut.matrix, disp.card_path, hdr_pq);
     if (!vk_res) return std::unexpected(vk_res.error());
     auto vk = std::move(*vk_res);
@@ -320,7 +363,6 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
     if (!cfg_res) return std::unexpected(cfg_res.error());
 
     // Start PipeWire low-latency audio capture if requested
-    const bool want_audio = cfg.audio && (cfg.capture_system_audio || cfg.capture_mic);
     std::unique_ptr<AudioCapture> audio;
     if (want_audio) {
         AudioCaptureConfig acfg{};
@@ -332,7 +374,10 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
         acfg.verbose = cfg.verbose;
         auto ares = AudioCapture::start(acfg);
         if (!ares) {
-            if (cfg.capture_mic && !cfg.mic_device.empty()) {
+            std::string lo_mic = cfg.mic_device;
+            std::transform(lo_mic.begin(), lo_mic.end(), lo_mic.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (cfg.capture_mic && !lo_mic.empty() && lo_mic != "default") {
                 return std::unexpected(ares.error());
             }
             std::cerr << "[vkcap] Warning: audio disabled (" << ares.error() << ")\n";
@@ -537,11 +582,14 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
             (void)::setpriority(PRIO_PROCESS, static_cast<id_t>(::gettid()), -5);
             std::vector<float> pcm(static_cast<size_t>(a_frame_sz) * 2);
             int64_t a_idx = 0;
+            bool was_paused = false;
             while (!audio_stop.load(std::memory_order_acquire) &&
                    !stop_flag.load(std::memory_order_acquire)) {
                 if (signals.paused.load(std::memory_order_acquire) ||
                     pause_updating.load(std::memory_order_acquire)) {
-                    // Wait until unpaused AND main loop finishes updating pause_offset_ns + audio sync
+                    // Keep ring tracking live audio with enough headroom for large encoder frames (FLAC 4608)
+                    was_paused = true;
+                    audio->drain_while_paused(static_cast<size_t>(a_frame_sz));
                     sleep_until_monotonic_ns(monotonic_now_ns() + 10'000'000LL, stop_flag);
                     continue;
                 }
@@ -551,6 +599,14 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
                                               ((total_samples % rate64) * 1'000'000'000LL) / rate64;
                 const int64_t target_ns = base_ns + pause_offset_ns.load(std::memory_order_acquire) +
                     sample_end_ns + audio_cushion_ns;
+                if (was_paused) {
+                    const int64_t rem_ns = std::max<int64_t>(0, target_ns - monotonic_now_ns());
+                    const int64_t rem_frames = (rem_ns * rate64) / 1'000'000'000LL;
+                    const size_t extra = (rem_frames < a_frame_sz)
+                        ? static_cast<size_t>(a_frame_sz - rem_frames) : 0u;
+                    audio->resume_sync(extra);
+                    was_paused = false;
+                }
                 if (monotonic_now_ns() < target_ns) {
                     sleep_until_monotonic_ns(target_ns, stop_flag);
                 }
@@ -639,6 +695,7 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
 
     uint64_t stall_skips = 0;
     uint64_t kms_misses = 0;
+    uint64_t consecutive_kms_misses = 0;
     uint64_t dup_reused = 0;
     int64_t max_wake_jitter_ns = 0;
     int64_t sum_wake_jitter_ns = 0;
@@ -652,7 +709,8 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
                 signals.save_replay.store(true, std::memory_order_release);
             } else if (ch == 'p' || ch == 'P') {
                 bool cur = signals.paused.load(std::memory_order_relaxed);
-                signals.paused.store(!cur, std::memory_order_release);
+                while (!signals.paused.compare_exchange_weak(
+                    cur, !cur, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
             } else if (ch == 'q' || ch == 'Q') {
                 stop_flag.store(true, std::memory_order_release);
                 break;
@@ -702,9 +760,8 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
             const int64_t p_dur = monotonic_now_ns() - p_start;
             pause_offset_ns.fetch_add(p_dur, std::memory_order_release);
             if (last_submitted_frame) av_frame_free(&last_submitted_frame);
-            if (audio) audio->resume_sync();
             pacer.on_resume();
-            // Release audio thread only after pause_offset_ns and audio->resume_sync() are committed
+            // Release audio thread only after pause_offset_ns is committed (vkcap-aenc runs resume_sync() itself)
             pause_updating.store(false, std::memory_order_release);
             {
                 std::lock_guard log_lk(stderr_mutex());
@@ -746,7 +803,9 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
         }
 
         bool unchanged = false;
-        auto frame_res = kms->grab_frame_dedup(cur_vb_seq, unchanged);
+        // Disable dedup whenever last_submitted_frame is null (e.g. first frame after resume)
+        // so grab_frame_dedup never returns an empty KmsFrame{}.
+        auto frame_res = kms->grab_frame_dedup(last_submitted_frame ? cur_vb_seq : 0u, unchanged);
         if (!frame_res) {
             // Brief transient miss during mode-set / fullscreen transition: refresh mode Hz
             // and clone the last frame to preserve strict CFR continuity (zero PTS gaps).
@@ -759,6 +818,12 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
             }
             check_hdr_modeset();
             ++kms_misses;
+            ++consecutive_kms_misses;
+            if (consecutive_kms_misses == static_cast<uint64_t>(std::max<uint32_t>(1u, cfg.fps)) * 5u) {
+                std::lock_guard log_lk(stderr_mutex());
+                std::cerr << "\n[vkcap] Warning: display scanout unavailable for 5s (DPMS off or disconnected?); holding last frame.\n"
+                          << std::flush;
+            }
             if (last_submitted_frame) {
                 if (AVFrame *dup = av_frame_clone(last_submitted_frame)) {
                     ++dup_reused;
@@ -769,12 +834,22 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
             frame_idx++;
             continue;
         }
+        consecutive_kms_misses = 0;
 
-        if (unchanged && last_submitted_frame) {
+        if (unchanged) {
             // Zero-compute duplicate-frame reuse: display did not flip & cursor did not move
-            if (AVFrame *dup = av_frame_clone(last_submitted_frame)) {
-                ++dup_reused;
-                encode_queue.push(dup, frame_idx++, kNoComputeSlot);
+            if (last_submitted_frame) {
+                if (AVFrame *dup = av_frame_clone(last_submitted_frame)) {
+                    ++dup_reused;
+                    encode_queue.push(dup, frame_idx++, kNoComputeSlot);
+                    continue;
+                }
+            }
+            // Fallback if av_frame_clone failed: re-grab full frame so empty KmsFrame{} never reaches Vulkan
+            frame_res = kms->grab_frame();
+            if (!frame_res) {
+                ++kms_misses;
+                frame_idx++;
                 continue;
             }
         }
@@ -806,6 +881,9 @@ std::expected<void, std::string> run_kms_pipeline(const Config &in_cfg, Pipeline
         update_last_frame(gpu_res->frame);
         encode_queue.push(gpu_res->frame, frame_idx++, gpu_res->slot_idx);
     }
+
+    // Restore terminal cooked/echo mode immediately so a second Ctrl+C during finalization cannot leave it raw
+    key_reader.restore();
 
     if (last_submitted_frame) av_frame_free(&last_submitted_frame);
 

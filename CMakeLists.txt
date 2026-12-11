@@ -6,6 +6,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 option(BUILD_TESTING "Build unit and GPU integration tests" ON)
 
 find_package(PkgConfig REQUIRED)
@@ -93,6 +97,8 @@ target_link_libraries(vkcap_core
         PkgConfig::FFMPEG
 )
 
+target_compile_definitions(vkcap_core PUBLIC VKCAP_VERSION="${PROJECT_VERSION}")
+
 target_compile_options(vkcap_core PRIVATE
     -Wall -Wextra -Wpedantic
     -Wno-missing-field-initializers
@@ -103,12 +109,6 @@ add_executable(vkcap src/main.cpp)
 target_link_libraries(vkcap PRIVATE vkcap_core)
 target_compile_options(vkcap PRIVATE -Wall -Wextra -Wpedantic)
 
-include(CheckIPOSupported)
-check_ipo_supported(RESULT IPO_SUPPORTED)
-if(IPO_SUPPORTED AND CMAKE_BUILD_TYPE STREQUAL "Release")
-    set_property(TARGET vkcap_core vkcap PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
-endif()
-
 install(TARGETS vkcap RUNTIME DESTINATION bin)
 
 if(BUILD_TESTING)
@@ -117,4 +117,13 @@ if(BUILD_TESTING)
     target_link_libraries(vkcap_tests PRIVATE vkcap_core)
     target_compile_options(vkcap_tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME vkcap_tests COMMAND vkcap_tests)
+endif()
+
+include(CheckIPOSupported)
+check_ipo_supported(RESULT IPO_SUPPORTED)
+if(IPO_SUPPORTED)
+    set_property(TARGET vkcap_core vkcap PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+    if(BUILD_TESTING)
+        set_property(TARGET vkcap_tests PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+    endif()
 endif()

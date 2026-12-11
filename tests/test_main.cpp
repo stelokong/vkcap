@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <iostream>
 #include <libdrm/drm_fourcc.h>
 #include <sstream>
@@ -411,6 +412,24 @@ void test_cli_and_privileges() {
                     check(out_buf[0] > 0.0f && std::abs(out_buf[200 * 2] - 0.4f) < 0.01f,
                           "trim_to_cushion resumes immediately with click-free fade-in");
                 }
+
+                // Long pause (>2s = >100k frames > 65536 ring capacity): drain_excess_to_cushion() keeps
+                // live audio flowing so resuming replays current audio (0.6f), not stale pre-pause audio (0.1f)
+                {
+                    AdaptiveAudioBuffer abuf(AdaptiveAudioBuffer::kDefaultTargetCushion);
+                    abuf.reset();
+                    std::vector<float> early_sig(960 * 2, 0.1f);
+                    std::vector<float> late_sig(960 * 2, 0.6f);
+                    for (int t = 0; t < 120; ++t) {  // 2.4 seconds of paused PipeWire ticks
+                        abuf.push_frames(t < 100 ? early_sig.data() : late_sig.data(), 960);
+                        abuf.drain_excess_to_cushion();
+                    }
+                    abuf.trim_to_cushion();
+                    std::vector<float> out_buf(960 * 2, 0.0f);
+                    abuf.pop_resampled(out_buf.data(), 960);
+                    check(std::abs(out_buf[200 * 2] - 0.6f) < 0.01f,
+                          "long pause (>2s) resumes with live audio (0.6f), not stale pre-pause buffer");
+                }
             }
 
             // Adaptive B-frame & quality level scaling + user_config persistence (crop, replay, device_explicit)
@@ -439,10 +458,32 @@ void test_cli_and_privileges() {
                 auto loaded = load_user_defaults(tmp_u);
                 std::filesystem::remove(tmp_u);
                 check(loaded.has_value() && loaded->has_value(), "load_user_defaults succeeds");
+                check((*loaded)->from_saved_defaults, "load_user_defaults sets from_saved_defaults");
                 check((*loaded)->device_index == 2 && (*loaded)->device_explicit, "non-zero device_index sets device_explicit");
                 check((*loaded)->crop.valid() && (*loaded)->crop.width == 1280 && (*loaded)->crop.x == 100, "crop persisted");
                 check((*loaded)->replay_seconds == 45, "replay_seconds persisted");
                 check((*loaded)->b_depth == 3 && (*loaded)->b_depth_explicit, "b_depth persisted");
+
+                // Explicit -p on CLI alongside saved defaults re-enables hardware-aware adaptation
+                const char *argv_ir_prof[] = {"vkcap", "--instant-replay", "-p", "compact"};
+                auto cir_p = parse_args(static_cast<int>(std::size(argv_ir_prof)), const_cast<char **>(argv_ir_prof), &**loaded);
+                check(cir_p.has_value() && !cir_p->from_saved_defaults && cir_p->profile == "compact",
+                      "explicit -p clears from_saved_defaults so profile adapts cleanly");
+
+                // format_config_summary must not mislabel default HdrMode::Auto as forced HDR10
+                Config sdr_auto{};
+                sdr_auto.hdr = HdrMode::Auto;
+                const std::string sum_auto = format_config_summary(sdr_auto);
+                check(sum_auto.find("Auto (SDR/HDR10)") != std::string::npos, "HdrMode::Auto summary says Auto (SDR/HDR10)");
+                Config hdr_pq_cfg{};
+                hdr_pq_cfg.hdr = HdrMode::Pq;
+                check(format_config_summary(hdr_pq_cfg).find("HDR10 (forced PQ") != std::string::npos,
+                      "HdrMode::Pq summary says HDR10 (forced PQ)");
+
+                // --version / -V flag
+                const char *argv_ver[] = {"vkcap", "--version"};
+                auto cver = parse_args(static_cast<int>(std::size(argv_ver)), const_cast<char **>(argv_ver));
+                check(cver.has_value() && cver->show_version, "--version sets show_version");
             }
         }
     }
@@ -503,17 +544,18 @@ void test_cli_and_privileges() {
     if (!disps->empty()) {
         const std::filesystem::path tmp_conf = "/tmp/vkcap_test_defaults.conf";
         std::filesystem::remove(tmp_conf);
+        const std::string disp_sel = (disps->size() > 1) ? "1\n" : "";
 
         // 1) Quick setup (SDR) with custom volumes (80% sys, 200% mic) + save as personal defaults
         {
             auto mics_res = AudioCapture::enumerate_microphones();
             const bool has_mics = mics_res && !mics_res->empty();
             Config ic;
-            // mode=1(quick), disp=1, hdr=n, profile=2(gameplay 120fps), sys_audio=y, sys_vol=80%,
-            // mic=y, [mic_choice=1 if mics listed], mic_vol=200%, cursor=n, res=1920x1080, out=wiz_out.mp4, save=y
-            std::string script = std::string("1\n1\nn\n2\ny\n80%\ny\n") +
+            // mode=1(quick), [disp=1 if >1 display], hdr=n, profile=2(gameplay 120fps), sys_audio=y, sys_vol=80%,
+            // mic=y, [mic_choice=1 if mics listed], mic_vol=200%, cursor=n, res=1920x1080, out=wiz out.mp4, save=y
+            std::string script = std::string("1\n") + disp_sel + "n\n2\ny\n80%\ny\n" +
                                  (has_mics ? "1\n" : "") +
-                                 "200%\nn\n1920x1080\nwiz_out.mp4\ny\n";
+                                 "200%\nn\n1920x1080\nwiz out.mp4\ny\n";
             std::istringstream in(script);
             std::ostringstream out;
             auto w = run_interactive_setup(ic, "vkcap", in, out, tmp_conf);
@@ -528,7 +570,8 @@ void test_cli_and_privileges() {
             check(ic.out_width == 1920 && ic.out_height == 1080, "quick scale");
             check(ic.input_gamut == InputGamut::Srgb, "quick setup defaults to sRGB passthrough");
             check(out.str().find("--input-gamut") == std::string::npos, "quick setup CLI omits default sRGB gamut");
-            check(ic.output_path == "wiz_out.mp4", "quick output");
+            check(out.str().find("-o 'wiz out.mp4'") != std::string::npos, "equivalent CLI quotes output paths with spaces");
+            check(ic.output_path == "wiz out.mp4", "quick output");
             check(std::filesystem::exists(tmp_conf), "defaults file saved");
         }
 
@@ -539,21 +582,22 @@ void test_cli_and_privileges() {
             std::ostringstream out;
             auto w2 = run_interactive_setup(ic2, "vkcap", in, out, tmp_conf);
             check(w2.has_value() && *w2, "saved defaults accepted immediately");
+            check(ic2.from_saved_defaults, "accepted saved defaults keep from_saved_defaults=true");
             check(ic2.fps == 120 && std::abs(ic2.mic_volume_pct - 200.0) < 1e-6, "saved defaults loaded accurately");
             check(ic2.input_gamut == InputGamut::Srgb, "saved defaults preserve sRGB passthrough");
-            check(ic2.output_path.ends_with(".mp4") && ic2.output_path != "wiz_out.mp4", "fresh timestamped .mp4 filename");
+            check(ic2.output_path.ends_with(".mp4") && ic2.output_path != "wiz out.mp4", "fresh timestamped .mp4 filename");
             check(out.str().find("Setup mode:") == std::string::npos, "does not ask basic/advanced when using saved defaults");
         }
 
         // 3) Decline saved defaults -> Advanced setup (SDR) -> decline saving (must preserve previous saved defaults!)
         {
             Config ic3;
-            // use_saved=n, mode=2(advanced), disp=1, dev=0, hdr=2(SDR), codec=2(hevc), pixfmt=2(p010), res=native, fps=90, cursor=y, dur=10,
+            // use_saved=n, mode=2(advanced), [disp=1], dev=0, hdr=2(SDR), codec=2(hevc), pixfmt=2(p010), res=native, fps=90, cursor=y, dur=10,
             // rc=1(vbr), bitrate=30M, max_br=45M, quality=2, tune=1(hq), usage=1(record), content=2(desktop),
             // idr=180, async=4, b_depth=1, qsz=6, scene_cut=y, gamut=2(edid opt-in), cs=1(bt709), range=2(full), sharp_chroma=y,
             // sys_audio=y, sys_vol=125, mic=n, acodec=3(flac), out=adv.mkv, save=n
             std::istringstream in(
-                "n\n2\n1\n0\n2\n2\n2\nnative\n90\ny\n10\n"
+                std::string("n\n2\n") + disp_sel + "0\n2\n2\n2\nnative\n90\ny\n10\n"
                 "1\n30M\n45M\n2\n1\n1\n2\n"
                 "180\n4\n1\n6\ny\n2\n1\n2\ny\n"
                 "y\n125\nn\n3\nadv.mkv\nn\n");
@@ -581,9 +625,9 @@ void test_cli_and_privileges() {
         // 3b) Quick setup (HDR10) & Advanced setup (HDR10): verify auto-P010, BT.2020, limited, no SDR prompts
         {
             const bool disp0_has_lut = (*disps)[0].hdr_metadata.crtc_gamma_lut_active;
-            // Quick HDR10: use_saved=n, mode=1(quick), disp=1, hdr=y, profile=1(default), sys=n, mic=n, cur=y, res=native, out=qhdr.mkv, save=n
+            // Quick HDR10: use_saved=n, mode=1(quick), [disp=1], hdr=y, profile=1(default), sys=n, mic=n, cur=y, res=native, out=qhdr.mkv, save=n
             Config iq_hdr;
-            std::istringstream in_qh("n\n1\n1\ny\n1\nn\nn\ny\n\nqhdr.mkv\nn\n");
+            std::istringstream in_qh(std::string("n\n1\n") + disp_sel + "y\n1\nn\nn\ny\n\nqhdr.mkv\nn\n");
             std::ostringstream out_qh;
             auto wqh = run_interactive_setup(iq_hdr, "vkcap", in_qh, out_qh, tmp_conf);
             check(wqh.has_value() && *wqh, "quick HDR10 wizard confirmed");
@@ -591,14 +635,14 @@ void test_cli_and_privileges() {
             check(iq_hdr.pixfmt == PixelFormat::P010 && iq_hdr.color_space == ColorSpace::Bt2020 &&
                   iq_hdr.color_range == ColorRange::Limited && !iq_hdr.dither, "quick HDR10 enforces P010 BT.2020 limited");
 
-            // Advanced HDR10: use_saved=n, mode=2(adv), disp=1, dev=0, hdr=3(pq), codec=1(av1) [pixfmt auto-p010],
+            // Advanced HDR10: use_saved=n, mode=2(adv), [disp=1], dev=0, hdr=3(pq), codec=1(av1) [pixfmt auto-p010],
             // res=native, fps=60, cursor=y, dur=0, rc=1(vbr), br=default, max_br=default, quality=default,
             // tune=1, usage=1, content=1, idr=0, async=4, b_depth=default, qsz=4, scene_cut=y,
             // [if !disp0_has_lut: cursor_nits=250, scrgb_nits=100], sharp_chroma=n, sys=n, mic=n, out=ahdr.mkv, save=n
             Config ia_hdr;
             std::string ah_script =
-                std::string("n\n2\n1\n0\n3\n1\n\n60\ny\n0\n"
-                            "1\n\n\n\n1\n1\n1\n0\n4\n\n4\ny\n") +
+                std::string("n\n2\n") + disp_sel + "0\n3\n1\n\n60\ny\n0\n"
+                "1\n\n\n\n1\n1\n1\n0\n4\n\n4\ny\n" +
                 (disp0_has_lut ? "" : "250\n100\n") +
                 "n\nn\nn\nahdr.mkv\nn\n";
             std::istringstream in_ah(ah_script);
@@ -714,7 +758,8 @@ void test_cli_and_privileges() {
                              disps->size(), builtin_profiles().size());
 }
 
-void verify_av1_container(const std::string &path, int expected_w, int expected_h, int min_frames, bool expect_audio = false) {
+void verify_video_container(const std::string &path, int expected_w, int expected_h, int min_frames,
+                            bool expect_audio = false, AVCodecID expected_codec = AV_CODEC_ID_AV1) {
     AVFormatContext *fmt = nullptr;
     check(avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) == 0, "avformat_open_input");
     check(avformat_find_stream_info(fmt, nullptr) >= 0, "avformat_find_stream_info");
@@ -728,14 +773,14 @@ void verify_av1_container(const std::string &path, int expected_w, int expected_
               fmt->streams[aidx]->codecpar->codec_id == AV_CODEC_ID_AAC, "audio codec is Opus/AAC");
     }
     AVStream *st = fmt->streams[vidx];
-    check(st->codecpar->codec_id == AV_CODEC_ID_AV1, "codec is AV1");
+    check(st->codecpar->codec_id == expected_codec, "stream codec matches expected");
     check(st->codecpar->width == expected_w && st->codecpar->height == expected_h, "stream dims");
 
-    const AVCodec *dec = avcodec_find_decoder(AV_CODEC_ID_AV1);
-    check(dec != nullptr, "AV1 decoder available");
+    const AVCodec *dec = avcodec_find_decoder(expected_codec);
+    check(dec != nullptr, "video decoder available");
     AVCodecContext *dctx = avcodec_alloc_context3(dec);
     check(avcodec_parameters_to_context(dctx, st->codecpar) >= 0, "params to decoder");
-    check(avcodec_open2(dctx, dec, nullptr) == 0, "open AV1 decoder");
+    check(avcodec_open2(dctx, dec, nullptr) == 0, "open video decoder");
 
     AVPacket *pkt = av_packet_alloc();
     AVFrame *frm = av_frame_alloc();
@@ -758,7 +803,11 @@ void verify_av1_container(const std::string &path, int expected_w, int expected_
     av_packet_free(&pkt);
     avcodec_free_context(&dctx);
     avformat_close_input(&fmt);
-    check(decoded >= min_frames, "decoded expected AV1 frame count");
+    check(decoded >= min_frames, "decoded expected frame count");
+}
+
+void verify_av1_container(const std::string &path, int expected_w, int expected_h, int min_frames, bool expect_audio = false) {
+    verify_video_container(path, expected_w, expected_h, min_frames, expect_audio, AV_CODEC_ID_AV1);
 }
 
 void test_kms_gpu_pipeline(PixelFormat pixfmt,
@@ -1079,6 +1128,11 @@ void test_experimental_features_unit() {
         const char *bad_sharp[] = {"vkcap", "--sharpen", "1.5", "-o", "x.mkv"};
         check(!parse_args(static_cast<int>(std::size(bad_sharp)), const_cast<char **>(bad_sharp)).has_value(),
               "reject --sharpen > 1.0");
+        const char *low_nits[] = {"vkcap", "--hdr-sdr-nits", "10", "--hdr-scrgb-nits", "15", "-o", "x.mkv"};
+        auto cln = parse_args(static_cast<int>(std::size(low_nits)), const_cast<char **>(low_nits));
+        check(cln.has_value() && std::abs(cln->hdr_sdr_nits - 10.0f) < 1e-3f &&
+              std::abs(cln->hdr_scrgb_nits - 15.0f) < 1e-3f,
+              "accept --hdr-sdr-nits / --hdr-scrgb-nits down to 10 nits");
     }
 
     // 3) user_config round-trip for new fields
@@ -1818,23 +1872,581 @@ void test_hdr10_crtc_fast_lut_equivalence() {
         d_mono_y, d_mono_uv, d_rgb_y, d_rgb_uv, d_u8_y, d_u8_uv, d_sc_y, d_sc_uv);
 }
 
+void test_colorimetry_and_cursor_accuracy() {
+    // Directly verify ITU-R BT.709 RGB->NV12/P010 pixel math and cursor compositing on GPU
+    constexpr uint32_t W = 640, H = 360;
+    auto expected_bt709_limited_y8 = [](uint8_t r8, uint8_t g8, uint8_t b8) -> double {
+        const double r = r8 / 255.0, g = g8 / 255.0, b = b8 / 255.0;
+        const double y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        return 16.0 + 219.0 * y;
+    };
+    auto expected_bt709_limited_cbcr8 = [](uint8_t r8, uint8_t g8, uint8_t b8) -> std::pair<double, double> {
+        const double r = r8 / 255.0, g = g8 / 255.0, b = b8 / 255.0;
+        const double y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        const double cb = 128.0 + 224.0 * ((b - y) / (2.0 * (1.0 - 0.0722)));
+        const double cr = 128.0 + 224.0 * ((r - y) / (2.0 * (1.0 - 0.2126)));
+        return {cb, cr};
+    };
+
+    // 1) NV12 Limited Range (dither off) + HW cursor compositing
+    {
+        Config cfg;
+        cfg.pixfmt = PixelFormat::Nv12;
+        cfg.color_space = ColorSpace::Bt709;
+        cfg.color_range = ColorRange::Limited;
+        cfg.dither = false;
+        cfg.capture_cursor = true;
+
+        auto vk = *VulkanCompute::create(cfg, false);
+        check(vk->configure_output(W, H).has_value(), "colorimetry nv12 configure_output");
+        auto db = *vk->create_test_dmabuf(W, H, 0, false);
+        auto cur = *vk->create_test_dmabuf(64, 64, 0, true);
+
+        KmsFrame kf{};
+        kf.primary.inode_key = db.inode_key;
+        kf.primary.drm_fourcc = DRM_FORMAT_ARGB8888;
+        kf.primary.width = W;
+        kf.primary.height = H;
+        kf.primary.drm_modifier = db.modifier;
+        kf.primary.has_modifier = true;
+        kf.primary.owns_fds = false;
+        kf.primary.num_planes = 1;
+        kf.primary.planes[0].fd = db.fd;
+        kf.primary.planes[0].stride = db.stride;
+        kf.primary.planes[0].size = db.stride * H;
+
+        kf.cursor.visible = true;
+        kf.cursor.x = 200;
+        kf.cursor.y = 100;
+        kf.cursor.width = 64;
+        kf.cursor.height = 64;
+        kf.cursor.surface.inode_key = cur.inode_key;
+        kf.cursor.surface.drm_fourcc = DRM_FORMAT_ARGB8888;
+        kf.cursor.surface.width = 64;
+        kf.cursor.surface.height = 64;
+        kf.cursor.surface.drm_modifier = cur.modifier;
+        kf.cursor.surface.has_modifier = true;
+        kf.cursor.surface.owns_fds = false;
+        kf.cursor.surface.num_planes = 1;
+        kf.cursor.surface.planes[0].fd = cur.fd;
+        kf.cursor.surface.planes[0].stride = cur.stride;
+        kf.cursor.surface.planes[0].size = cur.stride * 64;
+
+        auto res = vk->process_frame(kf);
+        check(res.has_value(), "colorimetry nv12 process_frame");
+        AVFrame *sw = av_frame_alloc();
+        sw->format = AV_PIX_FMT_NV12;
+        check(av_hwframe_transfer_data(sw, *res, 0) == 0, "colorimetry nv12 download");
+        av_frame_free(&(*res));
+
+        // Check gradient samples outside moving bar [0..64) and outside cursor [200..264)x[100..164)
+        double max_y_err = 0.0, max_c_err = 0.0;
+        for (uint32_t y = 200; y < 320; y += 16) {
+            for (uint32_t x = 128; x < 580; x += 32) {
+                const uint8_t r8 = static_cast<uint8_t>((x * 255u) / W);
+                const uint8_t g8 = static_cast<uint8_t>((y * 255u) / H);
+                const uint8_t b8 = 128u;
+                const uint8_t actual_y = sw->data[0][y * static_cast<uint32_t>(sw->linesize[0]) + x];
+                max_y_err = std::max(max_y_err, std::abs(static_cast<double>(actual_y) - expected_bt709_limited_y8(r8, g8, b8)));
+                const uint8_t actual_cb = sw->data[1][(y / 2) * static_cast<uint32_t>(sw->linesize[1]) + (x & ~1u)];
+                const uint8_t actual_cr = sw->data[1][(y / 2) * static_cast<uint32_t>(sw->linesize[1]) + (x & ~1u) + 1];
+                auto [ecb, ecr] = expected_bt709_limited_cbcr8(r8, g8, b8);
+                max_c_err = std::max(max_c_err, std::max(std::abs(actual_cb - ecb), std::abs(actual_cr - ecr)));
+            }
+        }
+        check(max_y_err <= 1.5, "NV12 BT.709 limited Y accuracy <= 1.5 LSB");
+        check(max_c_err <= 1.5, "NV12 BT.709 limited Cb/Cr accuracy <= 1.5 LSB");
+
+        // Verify solid white cursor arrow pixel (rel x=2, y=10 => x=202, y=110) composited to Y=235
+        const uint8_t cur_y = sw->data[0][110 * static_cast<uint32_t>(sw->linesize[0]) + 202];
+        check(std::abs(static_cast<int>(cur_y) - 235) <= 1, "HW cursor white arrow composites to limited Y=235");
+
+        av_frame_free(&sw);
+        vk->destroy_test_dmabuf(db);
+        vk->destroy_test_dmabuf(cur);
+        std::cout << std::format(
+            "[PASS] colorimetry_and_cursor_accuracy (NV12 BT.709 limited): max_y_err={:.2f} LSB, max_uv_err={:.2f} LSB, cursor_Y={}\n",
+            max_y_err, max_c_err, cur_y);
+    }
+
+    // 2) P010 Limited Range (10-bit exact BT.709 math)
+    {
+        Config cfg;
+        cfg.pixfmt = PixelFormat::P010;
+        cfg.color_space = ColorSpace::Bt709;
+        cfg.color_range = ColorRange::Limited;
+        cfg.dither = false;
+        cfg.capture_cursor = false;
+
+        auto vk = *VulkanCompute::create(cfg, false);
+        check(vk->configure_output(W, H).has_value(), "colorimetry p010 configure_output");
+        auto db = *vk->create_test_dmabuf(W, H, 0, false);
+
+        KmsFrame kf{};
+        kf.primary.inode_key = db.inode_key;
+        kf.primary.drm_fourcc = DRM_FORMAT_ARGB8888;
+        kf.primary.width = W;
+        kf.primary.height = H;
+        kf.primary.drm_modifier = db.modifier;
+        kf.primary.has_modifier = true;
+        kf.primary.owns_fds = false;
+        kf.primary.num_planes = 1;
+        kf.primary.planes[0].fd = db.fd;
+        kf.primary.planes[0].stride = db.stride;
+        kf.primary.planes[0].size = db.stride * H;
+
+        auto res = vk->process_frame(kf);
+        check(res.has_value(), "colorimetry p010 process_frame");
+        AVFrame *sw = av_frame_alloc();
+        sw->format = AV_PIX_FMT_P010LE;
+        check(av_hwframe_transfer_data(sw, *res, 0) == 0, "colorimetry p010 download");
+        av_frame_free(&(*res));
+
+        double max_y10_err = 0.0;
+        for (uint32_t y = 200; y < 320; y += 16) {
+            const auto *row = reinterpret_cast<const uint16_t *>(sw->data[0] + y * static_cast<uint32_t>(sw->linesize[0]));
+            for (uint32_t x = 128; x < 580; x += 32) {
+                const double r = static_cast<uint8_t>((x * 255u) / W) / 255.0;
+                const double g = static_cast<uint8_t>((y * 255u) / H) / 255.0;
+                const double b = 128.0 / 255.0;
+                const double exp_y10 = 64.0 + 876.0 * (0.2126 * r + 0.7152 * g + 0.0722 * b);
+                const int actual_y10 = static_cast<int>(row[x] >> 6);
+                max_y10_err = std::max(max_y10_err, std::abs(actual_y10 - exp_y10));
+            }
+        }
+        check(max_y10_err <= 1.5, "P010 BT.709 limited 10-bit Y accuracy <= 1.5 LSB");
+        av_frame_free(&sw);
+        vk->destroy_test_dmabuf(db);
+        std::cout << std::format(
+            "[PASS] colorimetry_p010_accuracy (P010 BT.709 limited): max_y10_err={:.2f} 10-bit LSB\n",
+            max_y10_err);
+    }
+
+    // 3) SharpYUV chroma scaling regression test (must match BT.709 Cb/Cr within <= 1.5 LSB on smooth colors)
+    {
+        Config cfg;
+        cfg.pixfmt = PixelFormat::Nv12;
+        cfg.color_space = ColorSpace::Bt709;
+        cfg.color_range = ColorRange::Limited;
+        cfg.sharp_chroma = true;
+        cfg.dither = false;
+        cfg.capture_cursor = false;
+
+        auto vk = *VulkanCompute::create(cfg, false);
+        check(vk->configure_output(W, H).has_value(), "sharpyuv colorimetry configure_output");
+        auto db = *vk->create_test_dmabuf(W, H, 0, false);
+
+        KmsFrame kf{};
+        kf.primary.inode_key = db.inode_key;
+        kf.primary.drm_fourcc = DRM_FORMAT_ARGB8888;
+        kf.primary.width = W;
+        kf.primary.height = H;
+        kf.primary.drm_modifier = db.modifier;
+        kf.primary.has_modifier = true;
+        kf.primary.owns_fds = false;
+        kf.primary.num_planes = 1;
+        kf.primary.planes[0].fd = db.fd;
+        kf.primary.planes[0].stride = db.stride;
+        kf.primary.planes[0].size = db.stride * H;
+
+        auto res = vk->process_frame(kf);
+        check(res.has_value(), "sharpyuv colorimetry process_frame");
+        AVFrame *sw = av_frame_alloc();
+        sw->format = AV_PIX_FMT_NV12;
+        check(av_hwframe_transfer_data(sw, *res, 0) == 0, "sharpyuv colorimetry download");
+        av_frame_free(&(*res));
+
+        double max_y_err = 0.0, max_c_err = 0.0;
+        for (uint32_t y = 200; y < 320; y += 16) {
+            for (uint32_t x = 128; x < 580; x += 32) {
+                const uint8_t r8 = static_cast<uint8_t>((x * 255u) / W);
+                const uint8_t g8 = static_cast<uint8_t>((y * 255u) / H);
+                const uint8_t b8 = 128u;
+                const uint8_t actual_y = sw->data[0][y * static_cast<uint32_t>(sw->linesize[0]) + x];
+                max_y_err = std::max(max_y_err, std::abs(static_cast<double>(actual_y) - expected_bt709_limited_y8(r8, g8, b8)));
+                const uint8_t actual_cb = sw->data[1][(y / 2) * static_cast<uint32_t>(sw->linesize[1]) + (x & ~1u)];
+                const uint8_t actual_cr = sw->data[1][(y / 2) * static_cast<uint32_t>(sw->linesize[1]) + (x & ~1u) + 1];
+                auto [ecb, ecr] = expected_bt709_limited_cbcr8(r8, g8, b8);
+                max_c_err = std::max(max_c_err, std::max(std::abs(actual_cb - ecb), std::abs(actual_cr - ecr)));
+            }
+        }
+        check(max_y_err <= 1.5, "SharpYUV NV12 BT.709 Y accuracy <= 1.5 LSB");
+        check(max_c_err <= 1.5, "SharpYUV NV12 BT.709 Cb/Cr accuracy <= 1.5 LSB (no desaturation)");
+        av_frame_free(&sw);
+        vk->destroy_test_dmabuf(db);
+        std::cout << std::format(
+            "[PASS] sharpyuv_colorimetry_accuracy (NV12 BT.709 limited): max_y_err={:.2f} LSB, max_uv_err={:.2f} LSB\n",
+            max_y_err, max_c_err);
+    }
+}
+
+void test_hevc_and_h264_codecs(const GpuEncodeSupport &gpu) {
+    auto run_codec = [](Codec codec, AVCodecID ff_id, PixelFormat pf, const char *label) {
+        const std::string out_path = std::format("/tmp/vkcap_test_codec_{}.mkv", label);
+        std::filesystem::remove(out_path);
+        Config cfg;
+        cfg.output_path = out_path;
+        cfg.fps = 60;
+        cfg.codec = codec;
+        cfg.codec_explicit = true;
+        cfg.pixfmt = pf;
+        cfg.capture_cursor = false;
+
+        auto vk = *VulkanCompute::create(cfg, false);
+        check(vk->configure_output(1280, 720).has_value(), "multi-codec configure_output");
+        auto enc = *VideoEncoder::open(cfg, 1280, 720, vk->hw_device_ref(), vk->hw_frames_ref(), false);
+        auto db = *vk->create_test_dmabuf(1280, 720, 0, false);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (uint32_t i = 0; i < 30; ++i) {
+            KmsFrame kf{};
+            kf.primary.inode_key = db.inode_key;
+            kf.primary.drm_fourcc = DRM_FORMAT_ARGB8888;
+            kf.primary.width = 1280;
+            kf.primary.height = 720;
+            kf.primary.drm_modifier = db.modifier;
+            kf.primary.has_modifier = true;
+            kf.primary.owns_fds = false;
+            kf.primary.num_planes = 1;
+            kf.primary.planes[0].fd = db.fd;
+            kf.primary.planes[0].stride = db.stride;
+            kf.primary.planes[0].size = db.stride * 720;
+            auto fres = vk->process_frame(kf);
+            check(fres.has_value(), "multi-codec process_frame");
+            AVFrame *avf = *fres;
+            check(enc->encode_frame(avf, static_cast<int64_t>(i)).has_value(), "multi-codec encode_frame");
+            av_frame_free(&avf);
+        }
+        check(enc->finish().has_value(), "multi-codec finish");
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        vk->destroy_test_dmabuf(db);
+        verify_video_container(out_path, 1280, 720, 30, false, ff_id);
+        std::filesystem::remove(out_path);
+        std::cout << std::format("[PASS] codec_{} (1280x720): 30 frames in {:.3f}s ({:.1f} fps)\n",
+                                 label, sec, 30.0 / sec);
+    };
+
+    if (gpu.hevc.supported) {
+        run_codec(Codec::Hevc, AV_CODEC_ID_HEVC, PixelFormat::Nv12, "hevc_nv12");
+        if (gpu.hevc.supports_10bit) {
+            run_codec(Codec::Hevc, AV_CODEC_ID_HEVC, PixelFormat::P010, "hevc_p010");
+        }
+        // Verify live fMP4 CFR frame-0 duration (no Opus pre-skip stretch) + hvc1 codec tag
+        {
+            const std::string mp4_path = "/tmp/vkcap_test_hevc_fmp4_cfr.mp4";
+            std::filesystem::remove(mp4_path);
+            Config cfg;
+            cfg.output_path = mp4_path;
+            cfg.fps = 60;
+            cfg.codec = Codec::Hevc;
+            cfg.codec_explicit = true;
+            cfg.pixfmt = PixelFormat::Nv12;
+            cfg.audio = true;
+            cfg.audio_codec = AudioCodec::Opus;
+            cfg.capture_cursor = false;
+
+            auto vk = *VulkanCompute::create(cfg, false);
+            check(vk->configure_output(640, 360).has_value(), "fmp4 hevc configure_output");
+            auto enc = *VideoEncoder::open(cfg, 640, 360, vk->hw_device_ref(), vk->hw_frames_ref(), true);
+            auto db = *vk->create_test_dmabuf(640, 360, 0, false);
+            const int afsz = enc->audio_frame_size();
+            std::vector<float> pcm(static_cast<size_t>(afsz) * 2, 0.05f);
+            int a_idx = 0;
+            for (int i = 0; i < 30; ++i) {
+                KmsFrame kf{};
+                kf.primary.inode_key = db.inode_key;
+                kf.primary.drm_fourcc = DRM_FORMAT_ARGB8888;
+                kf.primary.width = 640;
+                kf.primary.height = 360;
+                kf.primary.drm_modifier = db.modifier;
+                kf.primary.has_modifier = true;
+                kf.primary.owns_fds = false;
+                kf.primary.num_planes = 1;
+                kf.primary.planes[0].fd = db.fd;
+                kf.primary.planes[0].stride = db.stride;
+                kf.primary.planes[0].size = db.stride * 360;
+                auto fres = vk->process_frame(kf);
+                check(fres.has_value(), "fmp4 hevc process_frame");
+                AVFrame *avf = *fres;
+                check(enc->encode_frame(avf, i).has_value(), "fmp4 hevc encode_frame");
+                av_frame_free(&avf);
+                if ((i % 6) != 5) {
+                    check(enc->encode_audio_samples(pcm.data(), afsz, static_cast<int64_t>(a_idx) * afsz).has_value(),
+                          "fmp4 hevc audio");
+                    ++a_idx;
+                }
+            }
+            check(enc->finish().has_value(), "fmp4 hevc finish");
+            vk->destroy_test_dmabuf(db);
+
+            AVFormatContext *fmt = nullptr;
+            check(avformat_open_input(&fmt, mp4_path.c_str(), nullptr, nullptr) == 0, "open fmp4 hevc");
+            check(avformat_find_stream_info(fmt, nullptr) >= 0, "find_stream_info fmp4 hevc");
+            int vidx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+            check(vidx >= 0, "fmp4 hevc video stream");
+            check(fmt->streams[vidx]->codecpar->codec_tag == MKTAG('h', 'v', 'c', '1'),
+                  "HEVC in MP4 uses hvc1 codec tag");
+            AVPacket *pkt = av_packet_alloc();
+            std::vector<int64_t> durs;
+            while (av_read_frame(fmt, pkt) >= 0 && durs.size() < 4) {
+                if (pkt->stream_index == vidx) durs.push_back(pkt->duration);
+                av_packet_unref(pkt);
+            }
+            av_packet_free(&pkt);
+            avformat_close_input(&fmt);
+            check(durs.size() >= 3 && durs[0] == durs[1] && durs[1] == durs[2],
+                  "live fMP4 with Opus preserves exact CFR frame-0 duration (no pre-skip stretch)");
+            std::filesystem::remove(mp4_path);
+            std::cout << std::format("[PASS] fmp4_cfr_and_hvc1_tag (dur[0..2]=[{},{},{}], tag=hvc1)\n",
+                                     durs[0], durs[1], durs[2]);
+        }
+    }
+    if (gpu.h264.supported) {
+        run_codec(Codec::H264, AV_CODEC_ID_H264, PixelFormat::Nv12, "h264_nv12");
+    }
+
+    // Regression test: periodic IDR keyframes for HEVC & H.264 (idr_interval=0 in FFmpeg opts so
+    // every I-frame at gop_size is an AV_PKT_FLAG_KEY IDR frame, required for Instant Replay & fMP4).
+    auto verify_periodic_idr = [&](Codec codec, const char *label) {
+        const std::string out_path = std::format("/tmp/vkcap_test_idr_{}.mkv", label);
+        std::filesystem::remove(out_path);
+        Config cfg;
+        cfg.output_path = out_path;
+        cfg.fps = 30;
+        cfg.idr_interval = 15;
+        cfg.scene_cut = false;
+        cfg.codec = codec;
+        cfg.codec_explicit = true;
+        cfg.pixfmt = PixelFormat::Nv12;
+        cfg.audio = false;
+        cfg.capture_cursor = false;
+
+        auto vk = *VulkanCompute::create(cfg, false);
+        check(vk->configure_output(640, 360).has_value(), "periodic idr configure_output");
+        auto enc = *VideoEncoder::open(cfg, 640, 360, vk->hw_device_ref(), vk->hw_frames_ref(), false);
+        auto db = *vk->create_test_dmabuf(640, 360, 0, false);
+        for (int i = 0; i < 45; ++i) {
+            KmsFrame kf{};
+            kf.primary.inode_key = db.inode_key;
+            kf.primary.drm_fourcc = DRM_FORMAT_ARGB8888;
+            kf.primary.width = 640;
+            kf.primary.height = 360;
+            kf.primary.drm_modifier = db.modifier;
+            kf.primary.has_modifier = true;
+            kf.primary.owns_fds = false;
+            kf.primary.num_planes = 1;
+            kf.primary.planes[0].fd = db.fd;
+            kf.primary.planes[0].stride = db.stride;
+            kf.primary.planes[0].size = db.stride * 360;
+            auto fres = vk->process_frame(kf);
+            check(fres.has_value(), "periodic idr process_frame");
+            AVFrame *avf = *fres;
+            check(enc->encode_frame(avf, i).has_value(), "periodic idr encode_frame");
+            av_frame_free(&avf);
+        }
+        check(enc->finish().has_value(), "periodic idr finish");
+        vk->destroy_test_dmabuf(db);
+
+        AVFormatContext *fmt = nullptr;
+        check(avformat_open_input(&fmt, out_path.c_str(), nullptr, nullptr) == 0, "open periodic idr mkv");
+        check(avformat_find_stream_info(fmt, nullptr) >= 0, "find_stream_info periodic idr");
+        int vidx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+        check(vidx >= 0, "periodic idr video stream");
+        AVPacket *pkt = av_packet_alloc();
+        int key_count = 0;
+        while (av_read_frame(fmt, pkt) >= 0) {
+            if (pkt->stream_index == vidx && (pkt->flags & AV_PKT_FLAG_KEY)) ++key_count;
+            av_packet_unref(pkt);
+        }
+        av_packet_free(&pkt);
+        avformat_close_input(&fmt);
+        std::filesystem::remove(out_path);
+        check(key_count >= 3, "periodic IDR emits keyframe every gop_size frames (>=3 in 45 frames @ gop=15)");
+        std::cout << std::format("[PASS] periodic_idr_{} (keyframes={} in 45 frames @ gop=15)\n", label, key_count);
+    };
+    if (gpu.hevc.supported) verify_periodic_idr(Codec::Hevc, "hevc");
+    if (gpu.h264.supported) verify_periodic_idr(Codec::H264, "h264");
+}
+
+void test_audit_regressions() {
+    auto parse_vec = [](std::vector<std::string> args, const Config *base = nullptr) {
+        std::vector<char *> argv;
+        argv.reserve(args.size());
+        for (auto &s : args) argv.push_back(s.data());
+        return parse_args(static_cast<int>(argv.size()), argv.data(), base);
+    };
+
+    ProfileTarget target{};
+    target.width = 2560;
+    target.height = 1440;
+    target.refresh_hz = 144.0;
+
+    // 1. -p desktop --codec hevc/h264 & -p master --rc cqp --codec h264
+    {
+        auto r = parse_vec({"vkcap", "-p", "desktop", "--codec", "hevc"});
+        check(r.has_value(), "-p desktop --codec hevc must not fail on AV1 QP 62");
+        check(adapt_config_to_target(*r, target).has_value(), "adapt desktop hevc");
+        check(r->codec == Codec::Hevc && r->qp >= 0 && r->qp <= 51, "desktop hevc adapts to valid HEVC QP");
+
+        auto r2 = parse_vec({"vkcap", "-p", "master", "--rc", "cqp", "--codec", "h264"});
+        check(r2.has_value(), "-p master --rc cqp --codec h264 succeeds");
+        check(adapt_config_to_target(*r2, target).has_value(), "adapt master h264");
+        check(r2->qp == 18, "master cqp h264 adapts QP to 18 (not AV1 36)");
+    }
+
+    // 2. --no-dither preserved across adapt_config_to_target()
+    {
+        auto r = parse_vec({"vkcap", "-p", "gameplay", "--no-dither"});
+        check(r.has_value() && !r->dither && r->dither_explicit, "--no-dither sets dither_explicit");
+        check(adapt_config_to_target(*r, target).has_value(), "adapt gameplay --no-dither");
+        check(!r->dither, "--no-dither preserved after adapt_config_to_target");
+    }
+
+    // 3. Explicit --qp on VBR profile, explicit -b on CQP profile, --rc vbr on CQP profile
+    {
+        auto r1 = parse_vec({"vkcap", "-p", "default", "--qp", "40"});
+        check(r1.has_value() && r1->rc == RateControl::Cqp && r1->qp == 40, "--qp switches VBR profile to CQP");
+        auto r2 = parse_vec({"vkcap", "-p", "desktop", "-b", "15M"});
+        check(r2.has_value() && r2->rc == RateControl::Vbr && r2->bitrate == 15'000'000, "-b switches CQP profile to VBR");
+        auto r3 = parse_vec({"vkcap", "-p", "desktop", "--rc", "vbr"});
+        check(r3.has_value() && adapt_config_to_target(*r3, target).has_value(), "desktop --rc vbr adapts");
+        check(r3->bitrate > 0 && r3->max_bitrate >= r3->bitrate, "desktop --rc vbr computes adaptive bitrate");
+    }
+
+    // 4. Positional output filename with saved defaults, --mic/--with-mic, clustered -p, idr_interval adaptation
+    {
+        Config saved{};
+        saved.output_path = "/tmp/vkcap_default.mkv";
+        saved.audio = false;
+        saved.from_saved_defaults = true;
+        auto r1 = parse_vec({"vkcap", "--instant-replay", "clip.mkv"}, &saved);
+        check(r1.has_value() && r1->output_path == "clip.mkv", "positional output accepted with saved defaults");
+
+        auto r2 = parse_vec({"vkcap", "--no-audio", "--mic"});
+        check(r2.has_value() && r2->audio && r2->capture_mic, "--mic enables audio even after --no-audio");
+
+        auto r3 = parse_vec({"vkcap", "--with-mic", "OUT.MKV"});
+        check(r3.has_value() && r3->audio && r3->capture_mic && r3->mic_device.empty() && r3->output_path == "OUT.MKV",
+              "--with-mic does not steal positional output");
+
+        auto r4 = parse_vec({"vkcap", "-pcompact", "-f", "120"});
+        check(r4.has_value() && r4->profile == "compact", "clustered -pcompact applies profile");
+        check(adapt_config_to_target(*r4, target).has_value(), "adapt compact 120fps");
+        check(r4->idr_interval == 480, "compact adapts 4s GOP to 480 frames at 120fps");
+    }
+
+    // 5. Reject NaN / Inf / overflow float inputs & expand bare "~"
+    {
+        check(!parse_vec({"vkcap", "--sharpen", "nan"}).has_value(), "reject --sharpen nan");
+        check(!parse_vec({"vkcap", "--hdr-sdr-nits", "nan"}).has_value(), "reject --hdr-sdr-nits nan");
+        check(!parse_vec({"vkcap", "-d", "inf"}).has_value(), "reject -d inf");
+        check(!parse_vec({"vkcap", "-b", "1e20M"}).has_value(), "reject -b 1e20M");
+        check(!parse_vec({"vkcap", "--system-volume", "nan"}).has_value(), "reject --system-volume nan");
+        if (const char *home = std::getenv("HOME"); home && home[0] != '\0') {
+            check(expand_user_path("~") == std::string(home), "expand_user_path expands bare ~");
+        }
+    }
+
+    // 6. load_user_defaults sanitization
+    {
+        const std::filesystem::path bad_conf = "/tmp/vkcap_test_bad_defaults.conf";
+        {
+            std::ofstream f(bad_conf);
+            f << "fps=0\nout_width=1921\nout_height=1080\nsharpen=nan\nqueue_size=0\nasync_depth=0\ncontainer_ext=.MP4\n";
+        }
+        auto lres = load_user_defaults(bad_conf);
+        std::filesystem::remove(bad_conf);
+        check(lres.has_value() && lres->has_value(), "sanitized bad defaults.conf loads");
+        const Config &c = **lres;
+        check(c.fps == 60 && c.out_width == 0 && c.out_height == 0 && c.queue_size == 4 && c.async_depth == 2,
+              "bad defaults.conf values clamped/reset cleanly");
+        check(std::isfinite(c.sharpen) && c.sharpen == 0.0f, "NaN sharpen sanitized");
+    }
+
+    // 7. FramePacer re-lock after on_resume preserves phase offset
+    {
+        const int64_t base = 1'000'000'000LL;
+        FramePacer pacer(base, 60, 60.0);
+        const int64_t vb0 = base + 5'000'000LL;  // vblank 5 ms after base
+        pacer.observe_vblank(vb0, 1, vb0 + 1'000'000LL, 0);
+        const int64_t locked_phase = pacer.phase_offset_ns();
+        check(locked_phase != 0, "FramePacer acquires non-zero initial phase");
+        pacer.on_resume();
+        // Same vblank cadence after resume -> phase should remain stable, not jump to 0
+        const int64_t vb1 = vb0 + 16'666'667LL;
+        pacer.observe_vblank(vb1, 2, vb1 + 1'000'000LL, 0);
+        check(std::abs(pacer.phase_offset_ns() - locked_phase) < 200'000LL,
+              "FramePacer re-lock after on_resume preserves phase offset");
+    }
+
+    // 8. AdaptiveAudioBuffer FLAC (4608-frame) pause/resume cushion: zero underruns
+    {
+        AdaptiveAudioBuffer ring;
+        std::vector<float> src(4608 * 2, 0.25f);
+        std::vector<float> dst(4608 * 2, 0.0f);
+        // Simulate long pause (5 seconds) with FLAC extra cushion kept fresh
+        for (int i = 0; i < 60; ++i) {
+            ring.push_frames(src.data(), 4608);
+            ring.drain_excess_to_cushion(4608);
+        }
+        ring.trim_to_cushion(3000);  // Resume partway through a 4608-frame FLAC block
+        ring.push_frames(src.data(), 1608);  // Remaining frames arrive before target_ns
+        ring.pop_resampled(dst.data(), 4608);
+        check(ring.stats().underruns == 0, "FLAC pause/resume cushion produces zero underruns");
+    }
+
+    // 9. Default profile resolves concrete quality (std_q) instead of -1; summary never lies about quality=1
+    {
+        ProfileTarget t4 = target;
+        t4.av1.max_quality_levels = 4;  // max_q = 3 -> std_q = 2
+        Config cd{};
+        check(apply_profile(cd, "default", t4).has_value(), "apply default profile on 4-level GPU");
+        check(cd.quality == 2, "default profile resolves concrete std_q=2 (not -1)");
+        check(format_config_summary(cd).find("quality=2") != std::string::npos,
+              "format_config_summary shows resolved quality=2");
+        Config raw_auto{};
+        check(raw_auto.quality == -1 && format_config_summary(raw_auto).find("quality=auto") != std::string::npos,
+              "format_config_summary shows quality=auto when unresolved (-1)");
+    }
+
+    std::cout << "[PASS] audit_regressions (CLI, config sanitization, FramePacer, FLAC pause/resume)\n";
+}
+
 }  // namespace
 
 int main() {
     test_cli_and_privileges();
+    test_audit_regressions();
     test_experimental_features_unit();
-    test_kms_gpu_pipeline(PixelFormat::Nv12, 1920, 1080, 1920, 1080, 60, "mp4", true, true, true);
-    test_kms_gpu_pipeline(PixelFormat::P010, 1920, 1080, 1920, 1080, 60, "mkv", true, false, true);
-    test_kms_gpu_pipeline(PixelFormat::Nv12, 3840, 2160, 2560, 1440, 60, "webm", true);
-    test_kms_gpu_pipeline(PixelFormat::Nv12, 3840, 2160, 1920, 1080, 60, "mkv", true);
-    test_kms_gpu_pipeline(PixelFormat::Nv12, 3840, 2160, 3840, 2160, 180, "mkv", false);
-    test_fp16_bt2020_and_bframes();
-    test_instant_replay_and_crop();
-    test_sharp_chroma_and_cas();
-    test_scene_cut_forced_idr();
-    test_hdr10_pq_pipeline();
-    test_hdr10_crtc_gamma_lut();
+    test_colorimetry_and_cursor_accuracy();
+
+    const auto gpu = probe_gpu_encode_support();
+    if (!gpu.probed || !gpu.has_any_codec()) {
+        std::cout << "[SKIP] No Vulkan Video hardware encoder detected; GPU encode tests skipped.\n";
+        std::cout << "All unit and compute tests passed.\n";
+        return 0;
+    }
+
+    if (gpu.av1.supported) {
+        test_kms_gpu_pipeline(PixelFormat::Nv12, 1920, 1080, 1920, 1080, 60, "mp4", true, true, true);
+        if (gpu.av1.supports_10bit) {
+            test_kms_gpu_pipeline(PixelFormat::P010, 1920, 1080, 1920, 1080, 60, "mkv", true, false, true);
+        }
+        test_kms_gpu_pipeline(PixelFormat::Nv12, 3840, 2160, 2560, 1440, 60, "webm", true);
+        test_kms_gpu_pipeline(PixelFormat::Nv12, 3840, 2160, 1920, 1080, 60, "mkv", true);
+        test_kms_gpu_pipeline(PixelFormat::Nv12, 3840, 2160, 3840, 2160, 180, "mkv", false);
+        if (gpu.av1.supports_10bit) {
+            test_fp16_bt2020_and_bframes();
+        }
+        test_instant_replay_and_crop();
+        test_sharp_chroma_and_cas();
+        test_scene_cut_forced_idr();
+        if (gpu.av1.supports_10bit) {
+            test_hdr10_pq_pipeline();
+            test_hdr10_crtc_gamma_lut();
+        }
+    }
     test_hdr10_crtc_fast_lut_equivalence();
+    test_hevc_and_h264_codecs(gpu);
     std::cout << "All KMS unit and GPU integration tests passed.\n";
     return 0;
 }

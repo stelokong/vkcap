@@ -31,7 +31,7 @@ Or start recording immediately from the command line:
 ./build/vkcap -o ~/Videos/clip.mkv
 ```
 
-Press **`q`** or **`Ctrl+C`** (or send `SIGTERM` / close the terminal via `SIGHUP`) to cleanly flush both video and audio encoders and finalize the container. Live `.mp4` recordings use crash-safe fragmented MP4 (`+frag_keyframe+empty_moov+default_base_moof`) for instant finalization, while saved Instant Replay `.mp4` clips use `+faststart`. Press **`p`** in the terminal (or send `SIGUSR1`) at any time to pause/resume.
+Press **`q`** or **`Ctrl+C`** (or send `SIGTERM` / close the terminal via `SIGHUP`) to cleanly flush both video and audio encoders and finalize the container. Live `.mp4` recordings use crash-safe fragmented MP4 (`+frag_keyframe+delay_moov+default_base_moof+negative_cts_offsets`) for true CFR timing and instant finalization, while saved Instant Replay `.mp4` clips use `+faststart+negative_cts_offsets`. Press **`p`** in the terminal (or send `SIGUSR1`) at any time to pause/resume.
 
 ---
 
@@ -98,13 +98,13 @@ Reference values at **1440p @ ≥120 Hz on a 4-level AV1 GPU with B-frames (e.g.
 
 | Profile | Intended Use | Reference Parameters (1440p AV1) |
 | :--- | :--- | :--- |
-| `default` | Near-native quality, bounded bitrate (recommended default) | 60 fps, AV1, 8-bit NV12 + IGN dither, **VBR 20M (max 32M)**, `B-depth 2`, `quality=2`, `hq`, `scene-cut` |
-| `gameplay` | High-framerate gameplay | 120 fps, AV1, 8-bit NV12 + IGN dither, **VBR 35M (max 55M)**, `B-depth 2`, `quality=1`, `hq`, `scene-cut` |
+| `default` | Near-native quality, bounded bitrate (recommended default) | 60 fps, AV1, 8-bit NV12 + R2 dither, **VBR 20M (max 32M)**, `B-depth 2`, `quality=2`, `hq`, `scene-cut` |
+| `gameplay` | High-framerate gameplay | 120 fps, AV1, 8-bit NV12 + R2 dither, **VBR 35M (max 55M)**, `B-depth 2`, `quality=1`, `hq`, `scene-cut` |
 | `gameplay-10bit` | 10-bit high-framerate gameplay (zero banding) | 120 fps, AV1, 10-bit P010, **VBR 40M (max 60M)**, `B-depth 2`, `quality=1`, `hq`, `scene-cut` |
 | `master` | Archival / editing master (uncapped CQP) | 60 fps, AV1, 10-bit P010, **CQP 36** (`18` HEVC/H.264), `B-depth 2`, `quality=3`, `hq`, `sharp-chroma`, `scene-cut` |
-| `compact` | Small files for Discord / sharing / long sessions | 60 fps, AV1, 8-bit NV12 + IGN dither, **VBR 8M (max 12M)**, 4s GOP, `B-depth 2`, `quality=2`, `hq`, `scene-cut` |
-| `desktop` | Crisp UI, text, and tutorials at low bitrate | 60 fps, AV1, 8-bit NV12 + IGN dither, **CQP 62** (`26` HEVC/H.264), 4s GOP, `B-depth 2`, `content=desktop`, `sharp-chroma`, `scene-cut` |
-| `low-latency` | Minimum GPU/encoder footprint for max game FPS | 60 fps, AV1, 8-bit NV12 + IGN dither, **VBR 18M (max 28M)**, `quality=0`, `ll`, `async_depth=2`, no scene-cut |
+| `compact` | Small files for Discord / sharing / long sessions | 60 fps, AV1, 8-bit NV12 + R2 dither, **VBR 8M (max 12M)**, 4s GOP, `B-depth 2`, `quality=2`, `hq`, `scene-cut` |
+| `desktop` | Crisp UI, text, and tutorials at low bitrate | 60 fps, AV1, 8-bit NV12 + R2 dither, **CQP 62** (`26` HEVC/H.264), 4s GOP, `B-depth 2`, `content=desktop`, `sharp-chroma`, `scene-cut` |
+| `low-latency` | Minimum GPU/encoder footprint for max game FPS | 60 fps, AV1, 8-bit NV12 + R2 dither, **VBR 18M (max 28M)**, `quality=0`, `ll`, `async_depth=2`, no scene-cut |
 
 ### Common CLI Examples
 ```bash
@@ -185,7 +185,7 @@ While recording, `vkcap` prints a live single-line status bar with elapsed time,
 | `--audio-codec <name>` | `opus` | Audio codec: `opus`, `aac`, `flac` (`.webm` auto-selects `opus`; `.ivf` is video-only) |
 | `--audio-bitrate <rate>` | `192k` | Audio bitrate for `opus` / `aac` (48 kHz stereo) |
 | `--codec <name>` | `av1` (auto-fallback) | Video codec: `av1`, `hevc`, `h264` |
-| `--pixfmt <fmt>` | `nv12` | Surface format: `nv12` (8-bit + IGN dither) or `p010` (10-bit) |
+| `--pixfmt <fmt>` | `nv12` | Surface format: `nv12` (8-bit + R2 dither) or `p010` (10-bit) |
 | `--rc <mode>` | `auto` (VBR 20M/32M) | Rate control: `auto`, `vbr`, `cqp`, `cbr` |
 | `--qp <n>` | `52` (AV1) / `22` | CQP quantizer (`0..255` for AV1, `0..51` for HEVC/H.264); selects CQP when `--rc=auto` |
 | `-b, --bitrate <rate>` | `20M` | Target bitrate (e.g. `20M`, `35M`); selects VBR when `--rc=auto` |
@@ -194,7 +194,7 @@ While recording, `vkcap` prints a live single-line status bar with elapsed time,
 | `--tune <mode>` | `hq` | `default`, `hq`, `ll`, `ull`, `lossless` |
 | `--usage <mode>` | `record` | `default`, `transcode`, `stream`, `record`, `conference` |
 | `--content <mode>` | `rendered` | `default`, `camera`, `desktop`, `rendered` |
-| `--idr-interval <n>` | `fps * 2` | Keyframe interval in frames (2-second GOP default) |
+| `--idr-interval <n>` | `fps * 4` / `fps * 2` | Keyframe interval in frames (auto: 4s w/ scene-cut, 2s without or in replay mode) |
 | `--async-depth <1..64>` | `4` | Vulkan Video encode pipeline depth |
 | `--b-depth <1..8>` | auto (`2` / `1`) | Max B-frame reference depth (auto `2` on quality profiles when GPU supports B-frames) |
 | `--device <index>` | auto-matched | Vulkan physical device index (auto-matches KMS card on multi-GPU systems) |
@@ -207,9 +207,10 @@ While recording, `vkcap` prints a live single-line status bar with elapsed time,
 | `--scene-cut` / `--no-scene-cut` | on (off for `low-latency`) | Zero-stall GPU scene-cut detection (`16×9` luma grid + 64-bin histogram) that forces immediate IDR keyframes on scene cuts |
 | `--color-range <r>` | `limited` | `limited` (`tv`) or `full` (`pc`) |
 | `--color-space <cs>` | `bt709` | Output color space: `bt709` or `bt2020` |
-| `--no-dither` | off | Disable static spatial IGN dithering for 8-bit NV12 |
+| `--no-dither` | off | Disable static spatial R2 dithering for 8-bit NV12 |
 | `--queue-size <n>` | `4` | Bounded GPU-to-encoder ring buffer depth |
 | `-v, --verbose` | off | Print DRM/KMS, Vulkan, encoder, frame-pacing jitter, and audio sync skew telemetry |
+| `-V, --version` | — | Show vkcap version and exit |
 | `-h, --help` | — | Show CLI help |
 
 ---

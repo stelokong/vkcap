@@ -81,6 +81,7 @@ struct Config {
     size_t queue_size = 4;
     bool verbose = false;
     bool show_help = false;
+    bool show_version = false;
 
     // Tracks explicit user CLI overrides so hardware-aware profile adaptation
     // never clobbers an explicitly requested flag or saved user defaults.
@@ -94,6 +95,9 @@ struct Config {
     bool b_depth_explicit = false;
     bool sharp_chroma_explicit = false;
     bool scene_cut_explicit = false;
+    bool dither_explicit = false;
+    bool idr_interval_explicit = false;
+    bool output_explicit = false;
     bool from_saved_defaults = false;
 };
 
@@ -108,6 +112,7 @@ struct CodecEncodeCaps {
     uint32_t max_coded_height = 0;
     uint64_t max_hw_bitrate = 0;
     bool supports_b_frames = false;
+    uint32_t max_active_refs = 0;
 };
 
 struct ProfileTarget {

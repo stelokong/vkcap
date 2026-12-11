@@ -49,6 +49,10 @@ GpuEncodeSupport probe_gpu_encode_support(uint32_t device_index = 0,
                                           bool explicit_dev = false,
                                           std::string_view drm_card_path = {});
 
+/// Probes Vulkan Video encode capabilities directly on an existing FFmpeg AVVulkanDeviceContext
+/// without creating a temporary VkInstance.
+GpuEncodeSupport probe_gpu_encode_support(AVBufferRef *hw_device_ref);
+
 class VulkanCompute {
 public:
     VulkanCompute() = default;

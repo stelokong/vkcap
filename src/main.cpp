@@ -19,19 +19,36 @@ vkcap::PipelineSignals g_signals{};
 
 void handle_stop_signal(int sig) {
     g_signals.stop.store(true, std::memory_order_release);
-    // Restore default SIGINT so a second Ctrl+C force-exits if finalization is slow
+    // Restore terminal cooked/echo mode immediately so a rapid second Ctrl+C cannot leave it raw
     if (sig == SIGINT) {
+        vkcap::restore_terminal_async_safe();
         std::signal(SIGINT, SIG_DFL);
     }
 }
 
 void handle_pause_signal(int) {
     bool cur = g_signals.paused.load(std::memory_order_relaxed);
-    g_signals.paused.store(!cur, std::memory_order_release);
+    while (!g_signals.paused.compare_exchange_weak(
+        cur, !cur, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
 }
 
 void handle_save_replay_signal(int) {
     g_signals.save_replay.store(true, std::memory_order_release);
+}
+
+void handle_tstp_signal(int) {
+    vkcap::restore_terminal_async_safe();
+    std::signal(SIGTSTP, SIG_DFL);
+    std::raise(SIGTSTP);
+}
+
+void handle_cont_signal(int) {
+    struct sigaction sa_tstp{};
+    sa_tstp.sa_handler = handle_tstp_signal;
+    sigemptyset(&sa_tstp.sa_mask);
+    sa_tstp.sa_flags = SA_RESTART;
+    sigaction(SIGTSTP, &sa_tstp, nullptr);
+    vkcap::reenable_terminal_async_safe();
 }
 }  // namespace
 
@@ -47,6 +64,14 @@ int main(int argc, char **argv) {
     bool wants_replay = false;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
+        if (arg == "--") break;
+        if (arg == "-o" || arg == "--output" || arg == "-D" || arg == "--display" ||
+            arg == "-p" || arg == "--profile" || arg == "-f" || arg == "--fps" ||
+            arg == "-s" || arg == "--scale" || arg == "-d" || arg == "--duration" ||
+            arg == "-b" || arg == "--bitrate") {
+            ++i;
+            continue;
+        }
         if (arg == "--instant-replay" || arg.starts_with("--instant-replay=") ||
             arg == "--replay-buffer" || arg.starts_with("--replay-buffer=")) {
             wants_replay = true;
@@ -67,6 +92,10 @@ int main(int argc, char **argv) {
     }
     if (cfg_res->show_help) {
         vkcap::print_help(argv[0]);
+        return 0;
+    }
+    if (cfg_res->show_version) {
+        std::cout << "vkcap " << VKCAP_VERSION << '\n';
         return 0;
     }
     if (cfg_res->list_profiles) {
@@ -164,6 +193,18 @@ int main(int argc, char **argv) {
     sigemptyset(&sa_usr2.sa_mask);
     sa_usr2.sa_flags = SA_RESTART;
     sigaction(SIGUSR2, &sa_usr2, nullptr);
+
+    struct sigaction sa_tstp{};
+    sa_tstp.sa_handler = handle_tstp_signal;
+    sigemptyset(&sa_tstp.sa_mask);
+    sa_tstp.sa_flags = SA_RESTART;
+    sigaction(SIGTSTP, &sa_tstp, nullptr);
+
+    struct sigaction sa_cont{};
+    sa_cont.sa_handler = handle_cont_signal;
+    sigemptyset(&sa_cont.sa_mask);
+    sa_cont.sa_flags = SA_RESTART;
+    sigaction(SIGCONT, &sa_cont, nullptr);
 
     auto res = vkcap::run_kms_pipeline(cfg, g_signals);
     if (!res) {

@@ -131,7 +131,11 @@ public:
         if (err_ns < -half_period) err_ns += lock_period_ns_;
 
         if (!vblank_locked_) {
-            phase_offset_ns_ = std::clamp(err_ns, -half_period, half_period);
+            // err_ns is relative to current phase_offset_ns_ (already included in target_ns)
+            int64_t next_phase = phase_offset_ns_ + err_ns;
+            if (next_phase > half_period) next_phase -= lock_period_ns_;
+            else if (next_phase < -half_period) next_phase += lock_period_ns_;
+            phase_offset_ns_ = std::clamp(next_phase, -half_period, half_period);
             vblank_locked_ = true;
             return;
         }
@@ -211,6 +215,10 @@ private:
     uint32_t vrr_unstable_streak_ = 0;
     uint64_t vblank_wraps_ = 0;
 };
+
+/// Async-signal-safe helpers to restore/re-enable raw terminal mode on SIGINT / SIGTSTP / SIGCONT.
+void restore_terminal_async_safe() noexcept;
+void reenable_terminal_async_safe() noexcept;
 
 std::expected<void, std::string> run_kms_pipeline(const Config &cfg, PipelineSignals &signals);
 

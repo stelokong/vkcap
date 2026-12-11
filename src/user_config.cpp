@@ -1,11 +1,15 @@
 #include "user_config.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <format>
 #include <fstream>
 #include <sstream>
 #include <string_view>
+#include <type_traits>
 
 namespace vkcap {
 
@@ -105,13 +109,21 @@ bool parse_bool(std::string_view v) {
 
 template <typename T>
 bool parse_num(std::string_view v, T &out) {
-    auto [p, ec] = std::from_chars(v.data(), v.data() + v.size(), out);
-    return ec == std::errc() && p == v.data() + v.size();
+    T tmp{};
+    auto [p, ec] = std::from_chars(v.data(), v.data() + v.size(), tmp);
+    if (ec != std::errc() || p != v.data() + v.size()) return false;
+    if constexpr (std::is_floating_point_v<T>) {
+        if (!std::isfinite(tmp)) return false;
+    }
+    out = tmp;
+    return true;
 }
 
 std::string extract_ext(const std::string &path) {
     std::filesystem::path p(path);
     std::string ext = p.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (ext == ".mkv" || ext == ".mp4" || ext == ".webm" || ext == ".ivf") {
         return ext;
     }
@@ -244,12 +256,40 @@ std::expected<std::optional<Config>, std::string> load_user_defaults(const std::
         } else if (k == "queue_size") parse_num(v, cfg.queue_size);
     }
 
+    // Sanitize loaded numeric values to prevent corrupt/hand-edited defaults.conf from causing UB or crashes
+    if (cfg.fps < 1 || cfg.fps > 1000) cfg.fps = 60;
+    if ((cfg.out_width == 0) != (cfg.out_height == 0) ||
+        (cfg.out_width > 0 && (cfg.out_width < 64 || cfg.out_height < 64 ||
+                               (cfg.out_width & 1u) != 0 || (cfg.out_height & 1u) != 0))) {
+        cfg.out_width = 0;
+        cfg.out_height = 0;
+    }
+    if (cfg.duration_sec < 0.0 || cfg.duration_sec > 1e8) cfg.duration_sec = 0.0;
+    cfg.system_volume_pct = std::clamp(cfg.system_volume_pct, 0.0, 1000.0);
+    cfg.mic_volume_pct = std::clamp(cfg.mic_volume_pct, 0.0, 1000.0);
+    if (cfg.audio_bitrate < 8'000 || cfg.audio_bitrate > 10'000'000) cfg.audio_bitrate = 192'000;
+    if (cfg.qp < -1 || cfg.qp > 255) cfg.qp = -1;
+    if (cfg.bitrate < 0 || cfg.bitrate > 1'000'000'000'000LL) cfg.bitrate = 0;
+    if (cfg.max_bitrate < 0 || cfg.max_bitrate > 1'000'000'000'000LL) cfg.max_bitrate = 0;
+    if (cfg.quality < -1 || cfg.quality > 16) cfg.quality = -1;
+    if (cfg.idr_interval < 0 || cfg.idr_interval > 100000) cfg.idr_interval = 0;
+    if (cfg.async_depth < 1 || cfg.async_depth > 64) cfg.async_depth = 2;
+    if (cfg.b_depth < 1 || cfg.b_depth > 8) cfg.b_depth = 1;
+    if (cfg.device_index > 16) cfg.device_index = 0;
+    if (cfg.replay_seconds != 0 && (cfg.replay_seconds < 5 || cfg.replay_seconds > 600)) cfg.replay_seconds = 0;
+    cfg.hdr_sdr_nits = std::clamp(cfg.hdr_sdr_nits, 10.0f, 1000.0f);
+    cfg.hdr_scrgb_nits = std::clamp(cfg.hdr_scrgb_nits, 10.0f, 1000.0f);
+    cfg.sharpen = std::clamp(cfg.sharpen, 0.0f, 1.0f);
+    if (cfg.queue_size < 1 || cfg.queue_size > 64) cfg.queue_size = 4;
+
     if (!output_dir.empty()) {
         cfg.output_path = (std::filesystem::path(expand_user_path(output_dir)) /
                            default_output_filename(container_ext)).string();
     } else {
         cfg.output_path = default_output_filename(container_ext);
     }
+    // Saved personal defaults are already finalized; do not let adapt_config_to_target() clobber them
+    cfg.from_saved_defaults = true;
     return std::optional<Config>{std::move(cfg)};
 }
 
@@ -360,13 +400,21 @@ std::string format_config_summary(const Config &cfg) {
                       cfg.display.empty() ? "auto" : cfg.display,
                       res_str, cfg.fps, cfg.capture_cursor ? "on" : "off",
                       crop_desc, replay_desc);
+    const std::string q_str = (cfg.quality >= 0) ? std::to_string(cfg.quality) : "auto";
     ss << std::format("  Video   : {} ({}) | {} | quality={} | tune={} | content={}\n",
                       codec_to_str(cfg.codec), pixfmt_to_str(cfg.pixfmt), rc_str,
-                      cfg.quality >= 0 ? cfg.quality : 1,
+                      q_str,
                       tune_to_str(cfg.tune), content_to_str(cfg.content));
-    if (cfg.hdr != HdrMode::Off) {
-        ss << std::format("  Color   : HDR10 ({}, ST.2084 PQ BT.2020 limited) | cursor={:.0f} nits | scRGB={:.0f} nits | sharp-chroma={}{} | scene-cut={}\n",
-                          hdr_to_str(cfg.hdr), cfg.hdr_sdr_nits, cfg.hdr_scrgb_nits,
+    if (cfg.hdr == HdrMode::Pq) {
+        ss << std::format("  Color   : HDR10 (forced PQ, ST.2084 BT.2020 limited) | cursor={:.0f} nits | scRGB={:.0f} nits | sharp-chroma={}{} | scene-cut={}\n",
+                          cfg.hdr_sdr_nits, cfg.hdr_scrgb_nits,
+                          cfg.sharp_chroma ? "on" : "off",
+                          cfg.sharpen > 0.001f ? std::format(" | sharpen={:.2f}", cfg.sharpen) : "",
+                          cfg.scene_cut ? "on" : "off");
+    } else if (cfg.hdr == HdrMode::Auto) {
+        ss << std::format("  Color   : Auto (SDR/HDR10) | gamut={} -> {} ({}) | dither={} | sharp-chroma={}{} | scene-cut={}\n",
+                          gamut_to_str(cfg.input_gamut), cspace_to_str(cfg.color_space),
+                          crange_to_str(cfg.color_range), cfg.dither ? "on" : "off",
                           cfg.sharp_chroma ? "on" : "off",
                           cfg.sharpen > 0.001f ? std::format(" | sharpen={:.2f}", cfg.sharpen) : "",
                           cfg.scene_cut ? "on" : "off");

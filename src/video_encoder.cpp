@@ -1,5 +1,6 @@
 #include "video_encoder.hpp"
 #include "types.hpp"
+#include "vulkan_compute.hpp"
 
 #include <algorithm>
 #include <array>
@@ -81,114 +82,6 @@ std::string ff_err(int err) {
     char buf[128];
     av_strerror(err, buf, sizeof(buf));
     return std::string(buf);
-}
-
-struct VkEncodeCaps {
-    bool probed = false;
-    bool has_av1 = false;
-    bool has_hevc = false;
-    bool has_h264 = false;
-    bool supports_b_frames = false;
-    uint32_t max_quality_levels = 2;  // Conservative fallback if query unavailable
-    uint32_t max_active_refs = 0;
-};
-
-VkEncodeCaps probe_vk_encode_caps(AVBufferRef *hw_device_ref, Codec codec, PixelFormat pixfmt) {
-    VkEncodeCaps caps{};
-    if (!hw_device_ref || !hw_device_ref->data) return caps;
-    auto *hwdev = reinterpret_cast<AVHWDeviceContext *>(hw_device_ref->data);
-    auto *vkctx = reinterpret_cast<AVVulkanDeviceContext *>(hwdev->hwctx);
-    if (!vkctx || !vkctx->inst || !vkctx->phys_dev || !vkctx->get_proc_addr) return caps;
-
-    auto pfn_enum = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
-        vkctx->get_proc_addr(vkctx->inst, "vkEnumerateDeviceExtensionProperties"));
-    if (!pfn_enum) return caps;
-
-    uint32_t ext_cnt = 0;
-    if (pfn_enum(vkctx->phys_dev, nullptr, &ext_cnt, nullptr) != VK_SUCCESS) return caps;
-    std::vector<VkExtensionProperties> exts(ext_cnt);
-    pfn_enum(vkctx->phys_dev, nullptr, &ext_cnt, exts.data());
-    caps.probed = true;
-    for (const auto &e : exts) {
-        if (std::strcmp(e.extensionName, VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME) == 0) caps.has_av1 = true;
-        else if (std::strcmp(e.extensionName, VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME) == 0) caps.has_hevc = true;
-        else if (std::strcmp(e.extensionName, VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME) == 0) caps.has_h264 = true;
-    }
-
-    auto pfn_get_caps = reinterpret_cast<PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR>(
-        vkctx->get_proc_addr(vkctx->inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR"));
-    if (!pfn_get_caps) return caps;
-
-    VkVideoProfileInfoKHR prof{};
-    prof.sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR;
-    prof.chromaSubsampling = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR;
-    const VkVideoComponentBitDepthFlagBitsKHR bd = (pixfmt == PixelFormat::P010)
-        ? VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR
-        : VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
-    prof.lumaBitDepth = bd;
-    prof.chromaBitDepth = bd;
-
-    VkVideoEncodeAV1ProfileInfoKHR av1_p{VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR, nullptr, STD_VIDEO_AV1_PROFILE_MAIN};
-    VkVideoEncodeH265ProfileInfoKHR h265_p{VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PROFILE_INFO_KHR, nullptr,
-                                           (pixfmt == PixelFormat::P010) ? STD_VIDEO_H265_PROFILE_IDC_MAIN_10 : STD_VIDEO_H265_PROFILE_IDC_MAIN};
-    VkVideoEncodeH264ProfileInfoKHR h264_p{VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PROFILE_INFO_KHR, nullptr, STD_VIDEO_H264_PROFILE_IDC_HIGH};
-
-    switch (codec) {
-        case Codec::Av1:
-            if (!caps.has_av1) return caps;
-            prof.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
-            prof.pNext = &av1_p;
-            break;
-        case Codec::Hevc:
-            if (!caps.has_hevc) return caps;
-            prof.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
-            prof.pNext = &h265_p;
-            break;
-        case Codec::H264:
-            if (!caps.has_h264) return caps;
-            prof.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
-            prof.pNext = &h264_p;
-            break;
-    }
-
-    VkVideoEncodeAV1CapabilitiesKHR av1_caps{};
-    av1_caps.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR;
-    VkVideoEncodeH265CapabilitiesKHR h265_caps{};
-    h265_caps.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR;
-    VkVideoEncodeH264CapabilitiesKHR h264_caps{};
-    h264_caps.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR;
-
-    VkVideoEncodeCapabilitiesKHR enc_caps{};
-    enc_caps.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR;
-    if (codec == Codec::Av1) enc_caps.pNext = &av1_caps;
-    else if (codec == Codec::Hevc) enc_caps.pNext = &h265_caps;
-    else enc_caps.pNext = &h264_caps;
-
-    VkVideoCapabilitiesKHR vcaps{};
-    vcaps.sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR;
-    vcaps.pNext = &enc_caps;
-    if (pfn_get_caps(vkctx->phys_dev, &prof, &vcaps) == VK_SUCCESS) {
-        if (enc_caps.maxQualityLevels > 0) {
-            caps.max_quality_levels = enc_caps.maxQualityLevels;
-        }
-        caps.max_active_refs = vcaps.maxActiveReferencePictures;
-        switch (codec) {
-            case Codec::Av1:
-                caps.supports_b_frames = (av1_caps.maxBidirectionalCompoundReferenceCount > 0 &&
-                                          av1_caps.maxBidirectionalCompoundGroup1ReferenceCount > 0 &&
-                                          av1_caps.maxBidirectionalCompoundGroup2ReferenceCount > 0);
-                break;
-            case Codec::Hevc:
-                caps.supports_b_frames = (h265_caps.maxBPictureL0ReferenceCount > 0 &&
-                                          h265_caps.maxL1ReferenceCount > 0);
-                break;
-            case Codec::H264:
-                caps.supports_b_frames = (h264_caps.maxBPictureL0ReferenceCount > 0 &&
-                                          h264_caps.maxL1ReferenceCount > 0);
-                break;
-        }
-    }
-    return caps;
 }
 
 void fill_hdr_mdm(AVMasteringDisplayMetadata *mdm, const HdrMetadata &meta) noexcept {
@@ -367,7 +260,11 @@ struct VideoEncoder::Impl {
     std::deque<std::pair<uint64_t, int64_t>> replay_kf_seqs;  // (video_seq, pts) for O(1) keyframe eviction
     uint64_t replay_v_head_seq = 0;
     uint64_t replay_v_next_seq = 0;
+    int64_t replay_v_max_pts = AV_NOPTS_VALUE;
     uint64_t replay_bytes = 0;
+    AVRational immutable_v_tb{1, 60};
+    AVRational immutable_v_fps{60, 1};
+    AVRational immutable_a_tb{1, 48000};
     std::atomic<uint64_t> replay_clips_saved{0};
     uint32_t replay_save_seq = 0;
 
@@ -430,7 +327,9 @@ struct VideoEncoder::Impl {
             cleanup();
             return std::unexpected("Failed to initialize replay video stream");
         }
-        vst->codecpar->codec_tag = 0;
+        const bool is_mp4 = ofmt->oformat->name && std::strstr(ofmt->oformat->name, "mp4") != nullptr;
+        vst->codecpar->codec_tag = (is_mp4 && vst->codecpar->codec_id == AV_CODEC_ID_HEVC)
+            ? MKTAG('h', 'v', 'c', '1') : 0;
         vst->time_base = job.v_tb;
         vst->avg_frame_rate = job.v_fps;
         vst->r_frame_rate = job.v_fps;
@@ -456,8 +355,8 @@ struct VideoEncoder::Impl {
         }
 
         AVDictionary *mux_opts = nullptr;
-        if (ofmt->oformat->name && std::strstr(ofmt->oformat->name, "mp4") != nullptr) {
-            av_dict_set(&mux_opts, "movflags", "+faststart", 0);
+        if (is_mp4) {
+            av_dict_set(&mux_opts, "movflags", "+faststart+negative_cts_offsets", 0);
         }
         err = avformat_write_header(ofmt, &mux_opts);
         av_dict_free(&mux_opts);
@@ -473,8 +372,11 @@ struct VideoEncoder::Impl {
             if (vi < job.v_pkts.size() && (!ast || ai >= job.a_pkts.size())) {
                 pick_video = true;
             } else if (vi < job.v_pkts.size() && ast && ai < job.a_pkts.size()) {
-                pick_video = (av_compare_ts(job.v_pkts[vi]->dts, job.v_tb,
-                                            job.a_pkts[ai]->dts, job.a_tb) <= 0);
+                const int64_t v_ts = (job.v_pkts[vi]->dts != AV_NOPTS_VALUE) ? job.v_pkts[vi]->dts : job.v_pkts[vi]->pts;
+                const int64_t a_ts = (job.a_pkts[ai]->dts != AV_NOPTS_VALUE) ? job.a_pkts[ai]->dts : job.a_pkts[ai]->pts;
+                pick_video = (v_ts == AV_NOPTS_VALUE || a_ts == AV_NOPTS_VALUE)
+                    ? true
+                    : (av_compare_ts(v_ts, job.v_tb, a_ts, job.a_tb) <= 0);
             }
             if (pick_video) {
                 AVPacket *p = job.v_pkts[vi++];
@@ -564,6 +466,7 @@ struct VideoEncoder::Impl {
         replay_kf_seqs.clear();
         replay_v_head_seq = 0;
         replay_v_next_seq = 0;
+        replay_v_max_pts = AV_NOPTS_VALUE;
         replay_bytes = 0;
     }
 
@@ -571,13 +474,17 @@ struct VideoEncoder::Impl {
         if (is_video) {
             const uint64_t seq = replay_v_next_seq++;
             replay_v_pkts.push_back(p);
+            if (p->pts != AV_NOPTS_VALUE &&
+                (replay_v_max_pts == AV_NOPTS_VALUE || p->pts > replay_v_max_pts)) {
+                replay_v_max_pts = p->pts;
+            }
             if ((p->flags & AV_PKT_FLAG_KEY) != 0) {
                 replay_kf_seqs.emplace_back(seq, p->pts);
             }
             replay_bytes += static_cast<uint64_t>(p->size);
             const int64_t window_ticks = static_cast<int64_t>(cfg.replay_seconds) *
                                          static_cast<int64_t>(std::max<uint32_t>(1u, cfg.fps));
-            const int64_t newest = p->pts;
+            const int64_t newest = (replay_v_max_pts != AV_NOPTS_VALUE) ? replay_v_max_pts : p->pts;
             const int64_t cutoff = newest - window_ticks;
             // O(1) amortized eviction: advance keyframe index deque to latest keyframe <= cutoff
             // so the ring always starts on a keyframe covering at least replay_seconds.
@@ -845,6 +752,16 @@ struct VideoEncoder::Impl {
 
 VideoEncoder::~VideoEncoder() = default;
 
+std::string normalize_replay_ext(const std::string &path_str) {
+    std::string ext = std::filesystem::path(expand_user_path(path_str)).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext != ".mkv" && ext != ".mp4" && ext != ".webm" && ext != ".ivf") {
+        return ".mkv";
+    }
+    return ext;
+}
+
 std::expected<std::unique_ptr<VideoEncoder>, std::string> VideoEncoder::open(
     const Config &cfg,
     uint32_t width,
@@ -862,38 +779,42 @@ std::expected<std::unique_ptr<VideoEncoder>, std::string> VideoEncoder::open(
     if (hdr_meta) impl->hdr_meta = *hdr_meta;
     impl->is_replay = (cfg.replay_seconds > 0);
 
-    int err = avformat_alloc_output_context2(&impl->fmt_ctx, nullptr, nullptr, cfg.output_path.c_str());
+    const std::string fmt_hint = impl->is_replay
+        ? ("vkcap_replay" + normalize_replay_ext(cfg.output_path))
+        : cfg.output_path;
+    int err = avformat_alloc_output_context2(&impl->fmt_ctx, nullptr, nullptr, fmt_hint.c_str());
     if (err < 0 || !impl->fmt_ctx) {
         return std::unexpected(std::format("Could not determine output format for '{}': {}",
                                            cfg.output_path, ff_err(err)));
     }
 
-    // Probe GPU Vulkan Video encode extensions & quality levels for cross-vendor / older-GPU compatibility
+    // Probe GPU Vulkan Video encode extensions & quality levels on existing FFmpeg VkDevice
     Codec chosen_codec = cfg.codec;
-    VkEncodeCaps vcaps = probe_vk_encode_caps(hw_device_ref, chosen_codec, cfg.pixfmt);
-    if (vcaps.probed) {
-        if (!vcaps.has_av1 && !vcaps.has_hevc && !vcaps.has_h264) {
-            return std::unexpected(no_encode_support_error());
+    const GpuEncodeSupport gpu_caps = probe_gpu_encode_support(hw_device_ref);
+    if (gpu_caps.probed) {
+        if (!gpu_caps.has_any_codec()) {
+            return std::unexpected(no_encode_support_error(gpu_caps.device_name));
         }
         if (!cfg.codec_explicit) {
             auto codec_supported = [&](Codec c) {
-                if (c == Codec::Av1) return vcaps.has_av1;
-                if (c == Codec::Hevc) return vcaps.has_hevc;
-                return vcaps.has_h264;
+                if (c == Codec::Av1) return gpu_caps.av1.supported;
+                if (c == Codec::Hevc) return gpu_caps.hevc.supported;
+                return gpu_caps.h264.supported;
             };
             if (!codec_supported(chosen_codec)) {
-                if (vcaps.has_hevc) chosen_codec = Codec::Hevc;
-                else if (vcaps.has_h264) chosen_codec = Codec::H264;
+                if (gpu_caps.hevc.supported) chosen_codec = Codec::Hevc;
+                else if (gpu_caps.h264.supported) chosen_codec = Codec::H264;
                 if (chosen_codec != cfg.codec) {
                     std::cerr << std::format(
                         "[vkcap] GPU does not advertise {}; auto-falling back to {}\n",
                         codec_name(cfg.codec), codec_name(chosen_codec));
-                    vcaps = probe_vk_encode_caps(hw_device_ref, chosen_codec, cfg.pixfmt);
                 }
             }
         }
     }
     impl->cfg.codec = chosen_codec;
+    const CodecEncodeCaps &ccaps = (chosen_codec == Codec::Av1) ? gpu_caps.av1
+                                 : (chosen_codec == Codec::Hevc) ? gpu_caps.hevc : gpu_caps.h264;
 
     const char *cname = codec_name(chosen_codec);
     const AVCodec *codec = avcodec_find_encoder_by_name(cname);
@@ -916,18 +837,18 @@ std::expected<std::unique_ptr<VideoEncoder>, std::string> VideoEncoder::open(
         ? cfg.idr_interval
         : static_cast<int>(std::max<uint32_t>(1u, cfg.fps) * auto_gop_sec);
     const int eff_qp = (cfg.qp >= 0) ? cfg.qp : (chosen_codec == Codec::Av1 ? 52 : 22);
-    const int max_q = static_cast<int>(std::max<uint32_t>(1u, vcaps.max_quality_levels)) - 1;
+    const int max_q = static_cast<int>(std::max<uint32_t>(1u, ccaps.max_quality_levels)) - 1;
     const int auto_q = (max_q <= 1) ? max_q : std::max(1, (max_q + 1) / 2);
     const int eff_quality = (cfg.quality >= 0) ? std::min(cfg.quality, max_q) : auto_q;
-    int eff_b_depth = (!cfg.b_depth_explicit && vcaps.probed && !vcaps.supports_b_frames)
+    int eff_b_depth = (!cfg.b_depth_explicit && gpu_caps.probed && !ccaps.supports_b_frames)
         ? 1 : std::max(1, cfg.b_depth);
-    if (chosen_codec == Codec::Av1 && vcaps.probed &&
-        vcaps.max_active_refs > 0 && vcaps.max_active_refs <= 2 && eff_b_depth > 2) {
+    if (chosen_codec == Codec::Av1 && gpu_caps.probed &&
+        ccaps.max_active_refs > 0 && ccaps.max_active_refs <= 2 && eff_b_depth > 2) {
         if (cfg.b_depth_explicit) {
             std::cerr << std::format(
                 "[vkcap] Note: GPU AV1 encoder reports maxActiveReferencePictures={}; "
                 "clamping --b-depth from {} to 2 to avoid Vulkan Video DPB overflow.\n",
-                vcaps.max_active_refs, eff_b_depth);
+                ccaps.max_active_refs, eff_b_depth);
         }
         eff_b_depth = 2;
     }
@@ -994,7 +915,9 @@ std::expected<std::unique_ptr<VideoEncoder>, std::string> VideoEncoder::open(
     av_dict_set(&opts, "tune", tune_str(cfg.tune), 0);
     av_dict_set(&opts, "usage", usage_str(cfg.usage), 0);
     av_dict_set(&opts, "content", content_str(cfg.content), 0);
-    av_dict_set_int(&opts, "idr_interval", eff_idr, 0);
+    // In FFmpeg's Vulkan Video encoders, idr_interval is the distance in I-frames between IDR
+    // keyframes (0 = every I-frame at gop_size is an IDR keyframe; N > 0 skips N I-frames).
+    av_dict_set_int(&opts, "idr_interval", 0, 0);
     av_dict_set_int(&opts, "async_depth", cfg.async_depth, 0);
     av_dict_set_int(&opts, "b_depth", eff_b_depth, 0);
     if (hdr_pq && (chosen_codec == Codec::Av1 || chosen_codec == Codec::Hevc)) {
@@ -1014,9 +937,16 @@ std::expected<std::unique_ptr<VideoEncoder>, std::string> VideoEncoder::open(
     if (hdr_pq) {
         attach_hdr_codecpar_side_data(impl->stream->codecpar, impl->hdr_meta);
     }
+    const bool is_mp4 = impl->fmt_ctx->oformat->name &&
+                        std::strstr(impl->fmt_ctx->oformat->name, "mp4") != nullptr;
+    if (is_mp4 && impl->stream->codecpar->codec_id == AV_CODEC_ID_HEVC) {
+        impl->stream->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
+    }
     impl->stream->time_base = impl->enc_ctx->time_base;
     impl->stream->avg_frame_rate = impl->enc_ctx->framerate;
     impl->stream->r_frame_rate = impl->enc_ctx->framerate;
+    impl->immutable_v_tb = impl->enc_ctx->time_base;
+    impl->immutable_v_fps = impl->enc_ctx->framerate;
 
     // Optional low-latency audio stream (Opus / AAC / FLAC; skipped for video-only .ivf)
     const bool is_ivf = impl->fmt_ctx->oformat->name &&
@@ -1059,6 +989,7 @@ std::expected<std::unique_ptr<VideoEncoder>, std::string> VideoEncoder::open(
         impl->audio_enc_ctx->time_base = AVRational{1, 48000};
         if (acodec->id == AV_CODEC_ID_FLAC) {
             impl->audio_enc_ctx->sample_fmt = AV_SAMPLE_FMT_S32;
+            impl->audio_enc_ctx->bits_per_raw_sample = 24;
         } else if (std::strcmp(acodec->name, "libopus") == 0) {
             impl->audio_enc_ctx->sample_fmt = AV_SAMPLE_FMT_FLT;
             impl->audio_enc_ctx->bit_rate = cfg.audio_bitrate > 0 ? cfg.audio_bitrate : 192'000;
@@ -1088,6 +1019,7 @@ std::expected<std::unique_ptr<VideoEncoder>, std::string> VideoEncoder::open(
             return std::unexpected(std::format("avcodec_parameters_from_context(audio) failed: {}", ff_err(err)));
         }
         impl->audio_stream->time_base = impl->audio_enc_ctx->time_base;
+        impl->immutable_a_tb = impl->audio_enc_ctx->time_base;
 
         impl->audio_frame = av_frame_alloc();
         if (!impl->audio_frame) return std::unexpected("av_frame_alloc(audio) failed");
@@ -1133,10 +1065,10 @@ std::expected<std::unique_ptr<VideoEncoder>, std::string> VideoEncoder::open(
     }
 
     AVDictionary *mux_opts = nullptr;
-    if (impl->fmt_ctx->oformat->name && std::strstr(impl->fmt_ctx->oformat->name, "mp4") != nullptr) {
-        // Fragmented MP4: crash-safe on every keyframe (2s GOP) and instant 0 ms stop on Ctrl+C
-        // instead of rewriting multi-GB files via +faststart.
-        av_dict_set(&mux_opts, "movflags", "+frag_keyframe+empty_moov+default_base_moof", 0);
+    if (is_mp4) {
+        // Fragmented MP4 with delay_moov: crash-safe on every keyframe, instant 0 ms stop on Ctrl+C,
+        // and preserves true CFR + exact Opus/AAC pre-skip edit lists (unlike empty_moov which stretches frame 0).
+        av_dict_set(&mux_opts, "movflags", "+frag_keyframe+delay_moov+default_base_moof+negative_cts_offsets", 0);
     }
     err = avformat_write_header(impl->fmt_ctx, &mux_opts);
     av_dict_free(&mux_opts);
@@ -1298,8 +1230,10 @@ ReplayStats VideoEncoder::replay_stats() const noexcept {
     std::lock_guard lk(impl_->replay_mtx);
     double sec = 0.0;
     if (impl_->replay_v_pkts.size() >= 2) {
-        const int64_t span = impl_->replay_v_pkts.back()->pts - impl_->replay_v_pkts.front()->pts;
-        sec = static_cast<double>(std::max<int64_t>(0, span)) * av_q2d(impl_->enc_ctx->time_base);
+        const int64_t end_pts = (impl_->replay_v_max_pts != AV_NOPTS_VALUE)
+            ? impl_->replay_v_max_pts : impl_->replay_v_pkts.back()->pts;
+        const int64_t span = end_pts - impl_->replay_v_pkts.front()->pts;
+        sec = static_cast<double>(std::max<int64_t>(0, span)) * av_q2d(impl_->immutable_v_tb);
     }
     return {
         impl_->replay_bytes,
@@ -1337,9 +1271,10 @@ std::expected<std::string, std::string> VideoEncoder::save_replay_async(std::str
             ? impl_->replay_v_pkts[first_kf]->dts : v_base_pts;
         // Shift both PTS and DTS by the same origin to preserve exact CTS (pts - dts) with B-frames
         const int64_t v_origin = std::min(v_base_pts, v_base_dts);
-        const int64_t v_last_pts = impl_->replay_v_pkts.back()->pts;
+        const int64_t v_last_pts = (impl_->replay_v_max_pts != AV_NOPTS_VALUE)
+            ? impl_->replay_v_max_pts : impl_->replay_v_pkts.back()->pts;
         job.duration_sec = static_cast<double>(std::max<int64_t>(0, v_last_pts - v_base_pts + 1)) *
-                           av_q2d(impl_->enc_ctx->time_base);
+                           av_q2d(impl_->immutable_v_tb);
 
         // Zero-copy shallow packet references (AVBufferRef refcount++, no bitstream memcpy)
         job.v_pkts.reserve(impl_->replay_v_pkts.size() - first_kf);
@@ -1355,12 +1290,12 @@ std::expected<std::string, std::string> VideoEncoder::save_replay_async(std::str
             job.v_pkts.push_back(ref);
         }
 
-        if (impl_->audio_enc_ctx && !impl_->replay_a_pkts.empty()) {
-            const int64_t a_start_pts = av_rescale_q(v_origin, impl_->enc_ctx->time_base,
-                                                     impl_->audio_enc_ctx->time_base);
+        if (impl_->audio_stream && !impl_->replay_a_pkts.empty()) {
+            const int64_t a_start_pts = av_rescale_q(v_origin, impl_->immutable_v_tb, impl_->immutable_a_tb);
             job.a_pkts.reserve(impl_->replay_a_pkts.size());
             for (AVPacket *src : impl_->replay_a_pkts) {
-                if (src->pts < a_start_pts) continue;
+                const int64_t a_end = src->pts + (src->duration > 0 ? src->duration : 0);
+                if (a_end <= a_start_pts) continue;
                 AVPacket *ref = av_packet_alloc();
                 if (!ref || av_packet_ref(ref, src) < 0) {
                     if (ref) av_packet_free(&ref);
@@ -1374,32 +1309,29 @@ std::expected<std::string, std::string> VideoEncoder::save_replay_async(std::str
         }
     }
 
+    // Copy from immutable stream->codecpar templates initialized at open() (avoids racing live AVCodecContexts)
     job.v_par = avcodec_parameters_alloc();
-    if (!job.v_par || avcodec_parameters_from_context(job.v_par, impl_->enc_ctx) < 0) {
+    if (!job.v_par || avcodec_parameters_copy(job.v_par, impl_->stream->codecpar) < 0) {
         Impl::free_save_job(job);
         return std::unexpected("Failed to copy replay video codec parameters");
     }
-    if (impl_->hdr_pq) {
-        attach_hdr_codecpar_side_data(job.v_par, impl_->hdr_meta);
-    }
-    job.v_tb = impl_->enc_ctx->time_base;
-    job.v_fps = impl_->enc_ctx->framerate;
+    job.v_tb = impl_->immutable_v_tb;
+    job.v_fps = impl_->immutable_v_fps;
 
-    if (impl_->audio_enc_ctx) {
+    if (impl_->audio_stream) {
         job.a_par = avcodec_parameters_alloc();
-        if (!job.a_par || avcodec_parameters_from_context(job.a_par, impl_->audio_enc_ctx) < 0) {
+        if (!job.a_par || avcodec_parameters_copy(job.a_par, impl_->audio_stream->codecpar) < 0) {
             Impl::free_save_job(job);
             return std::unexpected("Failed to copy replay audio codec parameters");
         }
-        job.a_tb = impl_->audio_enc_ctx->time_base;
+        job.a_tb = impl_->immutable_a_tb;
     }
 
     if (!out_path_override.empty()) {
         job.out_path = expand_user_path(out_path_override);
     } else {
         std::filesystem::path base_p(expand_user_path(impl_->cfg.output_path));
-        std::string ext = base_p.extension().string();
-        if (ext != ".mkv" && ext != ".mp4" && ext != ".webm" && ext != ".ivf") ext = ".mkv";
+        const std::string ext = normalize_replay_ext(impl_->cfg.output_path);
         std::time_t now = std::time(nullptr);
         std::tm tm{};
         localtime_r(&now, &tm);

@@ -28,11 +28,15 @@
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 shared vec3 sBorder[32];
-// Only used on GPUs with gl_SubgroupSize < 16 (dead-code eliminated on Wave16/32/64)
-shared vec3 sSubR0[16];
-shared vec3 sSubR1[16];
-// Only used when !kExact1To1 && kEnableSharpen (13,872 B < 16 KB Vulkan minimum; dead-eliminated when off)
-shared vec3 sCasTile[34 * 34];
+// Only used on GPUs with gl_SubgroupSize < 16 (dead-code eliminated on Wave16/32/64);
+// 3 boundary slots per row supports both subgroupSize == 4 and subgroupSize == 8
+shared vec3 sSubR0[48];
+shared vec3 sSubR1[48];
+// Only used when !kExact1To1 && kEnableSharpen (3 * 4,624 = 13,872 B < 16 KB Vulkan minimum even
+// on drivers that pad shared vec3 to 16 B; avoids 3-wide LDS bank conflicts; dead-eliminated when off)
+shared float sCasR[34 * 34];
+shared float sCasG[34 * 34];
+shared float sCasB[34 * 34];
 // Fast 1024-entry DRM CRTC 1D LUT cache in LDS (8 KB < 16 KB Vulkan minimum; never active alongside sCasTile;
 // dead-code eliminated completely when kCrtcLutMode < 2u):
 //   - kCrtcLutMode == 2u / 4u (mono R==G==B): entries [0..1023] hold float bits (4 KB active)
@@ -126,7 +130,7 @@ struct Cr1D {
     float tc0, tc12, tc3;
 };
 
-Cr1D catmullRom1D(float srcCoord, float invSize) {
+Cr1D catmullRom1D(float srcCoord, float invSize, float minTc, float maxTc) {
     float texPos = srcCoord - 0.5;
     float f = fract(texPos);
     float basePos = texPos - f;
@@ -142,9 +146,9 @@ Cr1D catmullRom1D(float srcCoord, float invSize) {
 
     return Cr1D(
         w0, w12, w3,
-        (basePos - 0.5) * invSize,
-        (basePos + 0.5 + off12) * invSize,
-        (basePos + 2.5) * invSize
+        clamp((basePos - 0.5) * invSize, minTc, maxTc),
+        clamp((basePos + 0.5 + off12) * invSize, minTc, maxTc),
+        clamp((basePos + 2.5) * invSize, minTc, maxTc)
     );
 }
 
@@ -158,9 +162,9 @@ vec3 sampleCatmullRom2D(Cr1D x, Cr1D y) {
 
     float wSum = x.w12 * (y.w0 + y.w12 + y.w3) + (x.w0 + x.w3) * y.w12;
     vec3 res = c / max(wSum, 1e-5);
-    // Preserve >1.0 HDR headroom for linear FP16 scRGB; clamp SDR/PQ to [0, 1]
+    // Preserve >1.0 HDR headroom AND negative wide-gamut (P3/BT.2020) primaries in linear FP16 scRGB
     if (kDstPq && kSrcLinear) {
-        return max(res, vec3(0.0));
+        return res;
     }
     return clamp(res, 0.0, 1.0);
 }
@@ -174,7 +178,7 @@ vec3 sampleDownscaleArea(vec2 srcPx) {
            + textureLod(uSrc, (srcPx + vec2( d.x,  d.y)) * pc.invSrcSize, 0.0).rgb;
     vec3 res = c * 0.25;
     if (kDstPq && kSrcLinear) {
-        return max(res, vec3(0.0));
+        return res;
     }
     return clamp(res, 0.0, 1.0);
 }
@@ -263,26 +267,27 @@ vec3 targetOetfToLinearF32(vec3 c) {
     return srgbToLinearF32(c);
 }
 
-vec3 blendCursor(vec3 baseRgb, vec2 srcPx) {
-    vec2 rel = srcPx - pc.cursorRect.xy;
+vec3 blendCursor(vec3 baseRgb, vec2 srcEdgePx) {
+    vec2 rel = srcEdgePx - pc.cursorRect.xy;
     if (rel.x < 0.0 || rel.y < 0.0 || rel.x >= pc.cursorRect.z || rel.y >= pc.cursorRect.w) {
         return baseRgb;
     }
-    vec2 cuv = (rel + 0.5) * pc.invCursorSize;
+    vec2 cuv = rel * pc.invCursorSize;
     vec4 cur = textureLod(uCursor, cuv, 0.0);
     // DRM hardware cursor planes are composited BEFORE CRTC DEGAMMA_LUT/CTM/GAMMA_LUT
     if (kCrtcLutMode != 0u) {
         return clamp(cur.rgb + baseRgb * (1.0 - cur.a), 0.0, 1.0);
     }
     // DRM hardware cursor planes use premultiplied sRGB ARGB8888 alpha
-    if (kDstPq) {
+    if (kDstPq && (kSrcLinear || kSrcPq)) {
         vec3 curLin709 = (cur.a > 1e-4)
             ? (srgbToLinearF32(clamp(cur.rgb / cur.a, 0.0, 1.0)) * cur.a)
             : vec3(0.0);
         if (kSrcLinear) {
             // Linear FP16 scRGB base (1.0 = kHdrScrgbNits): blend cursor at kHdrSdrNits
+            // Preserve negative baseRgb primaries until kGm converts BT.709 -> BT.2020
             vec3 curScrgb = curLin709 * (kHdrSdrNits / max(kHdrScrgbNits, 1.0));
-            return max(curScrgb + baseRgb * (1.0 - cur.a), vec3(0.0));
+            return curScrgb + baseRgb * (1.0 - cur.a);
         }
         // Pre-encoded PQ BT.2020 base: blend cursor in linear 10000-nit light, re-encode PQ
         vec3 curLinPq = bt709ToBt2020Lin(curLin709) * (kHdrSdrNits * 0.0001);
@@ -363,8 +368,10 @@ vec3 finishColor(vec3 rgb) {
         if (kSrcPq && !kConvertGamut) {
             return clamp(rgb, 0.0, 1.0);
         }
+        // Preserve negative linear FP16 scRGB primaries until kGm converts BT.709 -> BT.2020
+        // (linearToPqF32 clamps post-gamut linear BT.2020 to [0, 1])
         vec3 lin = kSrcPq ? pqToLinearF32(rgb)
-                 : (kSrcLinear ? max(rgb, vec3(0.0)) * (kHdrScrgbNits * 0.0001)
+                 : (kSrcLinear ? rgb * (kHdrScrgbNits * 0.0001)
                                : srgbToLinearF32(clamp(rgb, 0.0, 1.0)) * (kHdrSdrNits * 0.0001));
         if (kConvertGamut) {
             lin = vec3(
@@ -497,15 +504,16 @@ vec3 sampleScaledAt(vec2 px, bool wideDownscale) {
     if (wideDownscale) {
         b = sampleDownscaleArea(px);
     } else {
-        Cr1D cx = catmullRom1D(px.x, pc.invSrcSize.x);
-        Cr1D cy = catmullRom1D(px.y, pc.invSrcSize.y);
+        vec2 minTc = (pc.srcOffset + 0.5) * pc.invSrcSize;
+        vec2 maxTc = (pc.srcOffset + vec2(pc.dstExtent) * pc.srcStepPx - 0.5) * pc.invSrcSize;
+        Cr1D cx = catmullRom1D(px.x, pc.invSrcSize.x, minTc.x, maxTc.x);
+        Cr1D cy = catmullRom1D(px.y, pc.invSrcSize.y, minTc.y, maxTc.y);
         b = sampleCatmullRom2D(cx, cy);
     }
     if (kHasCursor) {
-        vec2 p = px - 0.5;
-        if (p.x >= pc.cursorRect.x && p.x < pc.cursorRect.x + pc.cursorRect.z &&
-            p.y >= pc.cursorRect.y && p.y < pc.cursorRect.y + pc.cursorRect.w) {
-            b = blendCursor(b, p);
+        if (px.x >= pc.cursorRect.x && px.x < pc.cursorRect.x + pc.cursorRect.z &&
+            px.y >= pc.cursorRect.y && px.y < pc.cursorRect.y + pc.cursorRect.w) {
+            b = blendCursor(b, px);
         }
     }
     if (kConvertGamut || kSrcLinear || kDstPq || (kCrtcLutMode != 0u)) {
@@ -576,9 +584,9 @@ void main() {
         }
 
         if (kHasCursor) {
-            vec2 p00 = vec2(off + c00);
-            if (p00.x + 2.0 >= pc.cursorRect.x && p00.x <= pc.cursorRect.x + pc.cursorRect.z &&
-                p00.y + 2.0 >= pc.cursorRect.y && p00.y <= pc.cursorRect.y + pc.cursorRect.w) {
+            vec2 p00 = vec2(off + c00) + 0.5;
+            if (p00.x + 1.0 >= pc.cursorRect.x && p00.x < pc.cursorRect.x + pc.cursorRect.z &&
+                p00.y + 1.0 >= pc.cursorRect.y && p00.y < pc.cursorRect.y + pc.cursorRect.w) {
                 rgb00 = blendCursor(rgb00, p00);
                 rgb10 = blendCursor(rgb10, p00 + vec2(1.0, 0.0));
                 rgb01 = blendCursor(rgb01, p00 + vec2(0.0, 1.0));
@@ -600,9 +608,9 @@ void main() {
             if (lid < 32u) {
                 vec3 b = borderRaw;
                 if (kHasCursor) {
-                    vec2 pL = vec2(float(borderLx), float(borderLy));
-                    if (pL.x + 1.0 >= pc.cursorRect.x && pL.x <= pc.cursorRect.x + pc.cursorRect.z &&
-                        pL.y + 1.0 >= pc.cursorRect.y && pL.y <= pc.cursorRect.y + pc.cursorRect.w) {
+                    vec2 pL = vec2(float(borderLx), float(borderLy)) + 0.5;
+                    if (pL.x >= pc.cursorRect.x && pL.x < pc.cursorRect.x + pc.cursorRect.z &&
+                        pL.y >= pc.cursorRect.y && pL.y < pc.cursorRect.y + pc.cursorRect.w) {
                         b = blendCursor(b, pL);
                     }
                 }
@@ -610,8 +618,9 @@ void main() {
             }
             if (gl_SubgroupSize < 16u) {
                 if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u && gl_LocalInvocationID.x < 15u) {
-                    sSubR0[gl_LocalInvocationID.y] = rgb10;
-                    sSubR1[gl_LocalInvocationID.y] = rgb11;
+                    uint slot = gl_LocalInvocationID.y * 3u + (gl_LocalInvocationID.x >> 2u);
+                    sSubR0[slot] = rgb10;
+                    sSubR1[slot] = rgb11;
                 }
             }
             barrier();
@@ -620,8 +629,9 @@ void main() {
                 rgbL0 = sBorder[gl_LocalInvocationID.y * 2u];
                 rgbL1 = sBorder[gl_LocalInvocationID.y * 2u + 1u];
             } else if (gl_SubgroupSize < 16u && gl_SubgroupInvocationID == 0u) {
-                rgbL0 = sSubR0[gl_LocalInvocationID.y];
-                rgbL1 = sSubR1[gl_LocalInvocationID.y];
+                uint slot = gl_LocalInvocationID.y * 3u + ((gl_LocalInvocationID.x - 1u) >> 2u);
+                rgbL0 = sSubR0[slot];
+                rgbL1 = sSubR1[slot];
             } else {
                 rgbL0 = shufL0;
                 rgbL1 = shufL1;
@@ -633,9 +643,9 @@ void main() {
                 rgbL0 = texelFetch(uSrc, ivec2(lx, off.y + c00.y), 0).rgb;
                 rgbL1 = texelFetch(uSrc, ivec2(lx, off.y + c01.y), 0).rgb;
                 if (kHasCursor) {
-                    vec2 pL = vec2(float(lx), float(off.y + c00.y));
-                    if (pL.x + 1.0 >= pc.cursorRect.x && pL.x <= pc.cursorRect.x + pc.cursorRect.z &&
-                        pL.y + 2.0 >= pc.cursorRect.y && pL.y <= pc.cursorRect.y + pc.cursorRect.w) {
+                    vec2 pL = vec2(float(lx), float(off.y + c00.y)) + 0.5;
+                    if (pL.x >= pc.cursorRect.x && pL.x < pc.cursorRect.x + pc.cursorRect.z &&
+                        pL.y + 1.0 >= pc.cursorRect.y && pL.y < pc.cursorRect.y + pc.cursorRect.w) {
                         rgbL0 = blendCursor(rgbL0, pL);
                         rgbL1 = blendCursor(rgbL1, pL + vec2(0.0, 1.0));
                     }
@@ -646,9 +656,10 @@ void main() {
             }
         }
     } else {
-        // Uniform control flow before subgroup/workgroup sync (out-of-bounds c00 is clamped safely)
-        vec2 px00 = pc.srcBasePx + vec2(c00) * pc.srcStepPx;
-        vec2 px11 = px00 + pc.srcStepPx;
+        // Uniform control flow before subgroup/workgroup sync; clamp out-of-bounds threads to
+        // dstExtent-1 (true clamp-to-edge) so non-32-aligned CAS borders don't mirror dstExtent-2.
+        vec2 px00 = pc.srcBasePx + vec2(min(base, pc.dstExtent - 1u)) * pc.srcStepPx;
+        vec2 px11 = pc.srcBasePx + vec2(min(base + 1u, pc.dstExtent - 1u)) * pc.srcStepPx;
         const bool wideDownscale = (pc.srcStepPx.x > 1.55) || (pc.srcStepPx.y > 1.55);
 
         if (wideDownscale) {
@@ -657,10 +668,12 @@ void main() {
             rgb01 = sampleDownscaleArea(vec2(px00.x, px11.y));
             rgb11 = sampleDownscaleArea(px11);
         } else {
-            Cr1D cx0 = catmullRom1D(px00.x, pc.invSrcSize.x);
-            Cr1D cx1 = catmullRom1D(px11.x, pc.invSrcSize.x);
-            Cr1D cy0 = catmullRom1D(px00.y, pc.invSrcSize.y);
-            Cr1D cy1 = catmullRom1D(px11.y, pc.invSrcSize.y);
+            vec2 minTc = (pc.srcOffset + 0.5) * pc.invSrcSize;
+            vec2 maxTc = (pc.srcOffset + vec2(pc.dstExtent) * pc.srcStepPx - 0.5) * pc.invSrcSize;
+            Cr1D cx0 = catmullRom1D(px00.x, pc.invSrcSize.x, minTc.x, maxTc.x);
+            Cr1D cx1 = catmullRom1D(px11.x, pc.invSrcSize.x, minTc.x, maxTc.x);
+            Cr1D cy0 = catmullRom1D(px00.y, pc.invSrcSize.y, minTc.y, maxTc.y);
+            Cr1D cy1 = catmullRom1D(px11.y, pc.invSrcSize.y, minTc.y, maxTc.y);
             rgb00 = sampleCatmullRom2D(cx0, cy0);
             rgb10 = sampleCatmullRom2D(cx1, cy0);
             rgb01 = sampleCatmullRom2D(cx0, cy1);
@@ -668,14 +681,12 @@ void main() {
         }
 
         if (kHasCursor) {
-            vec2 p00 = px00 - 0.5;
-            vec2 p11 = px11 - 0.5;
-            if (p11.x >= pc.cursorRect.x && p00.x < pc.cursorRect.x + pc.cursorRect.z &&
-                p11.y >= pc.cursorRect.y && p00.y < pc.cursorRect.y + pc.cursorRect.w) {
-                rgb00 = blendCursor(rgb00, p00);
-                rgb10 = blendCursor(rgb10, vec2(p11.x, p00.y));
-                rgb01 = blendCursor(rgb01, vec2(p00.x, p11.y));
-                rgb11 = blendCursor(rgb11, p11);
+            if (px11.x >= pc.cursorRect.x && px00.x < pc.cursorRect.x + pc.cursorRect.z &&
+                px11.y >= pc.cursorRect.y && px00.y < pc.cursorRect.y + pc.cursorRect.w) {
+                rgb00 = blendCursor(rgb00, px00);
+                rgb10 = blendCursor(rgb10, vec2(px11.x, px00.y));
+                rgb01 = blendCursor(rgb01, vec2(px00.x, px11.y));
+                rgb11 = blendCursor(rgb11, px11);
             }
         }
         if (needsFinish) {
@@ -687,76 +698,124 @@ void main() {
 
         const uint lid = gl_LocalInvocationIndex;
         if (kEnableSharpen) {
-            // Populate 34x34 LDS tile (32x32 core + 1-pixel N/S/E/W halo) for single-dispatch CAS
+            // Populate 34x34 LDS tile (32x32 core + 1-pixel N/S/E/W halo + left corners) for single-dispatch CAS
             uint tx = gl_LocalInvocationID.x * 2u + 1u;
             uint ty = gl_LocalInvocationID.y * 2u + 1u;
-            sCasTile[ty * 34u + tx]             = rgb00;
-            sCasTile[ty * 34u + tx + 1u]        = rgb10;
-            sCasTile[(ty + 1u) * 34u + tx]      = rgb01;
-            sCasTile[(ty + 1u) * 34u + tx + 1u] = rgb11;
+            uint p00i = ty * 34u + tx;
+            uint p10i = p00i + 1u;
+            uint p01i = p00i + 34u;
+            uint p11i = p01i + 1u;
+            sCasR[p00i] = rgb00.r; sCasG[p00i] = rgb00.g; sCasB[p00i] = rgb00.b;
+            sCasR[p10i] = rgb10.r; sCasG[p10i] = rgb10.g; sCasB[p10i] = rgb10.b;
+            sCasR[p01i] = rgb01.r; sCasG[p01i] = rgb01.g; sCasB[p01i] = rgb01.b;
+            sCasR[p11i] = rgb11.r; sCasG[p11i] = rgb11.g; sCasB[p11i] = rgb11.b;
 
-            // Lanes 0..127 cooperatively populate the 4 edges (32 px each)
-            if (lid < 128u) {
+            // Pre-fetch tileX-2 left-border west neighbor in Wave 0 so its latency overlaps halo loads
+            vec3 casLeftW = vec3(0.0);
+            if (lid < 32u) {
+                int tileX = int(gl_WorkGroupID.x * 32u);
+                int tileY = int(gl_WorkGroupID.y * 32u);
+                int maxX = int(pc.dstExtent.x) - 1;
+                int maxY = int(pc.dstExtent.y) - 1;
+                int wx = clamp(tileX - 2, 0, maxX);
+                int wy = clamp(tileY + int(lid), 0, maxY);
+                vec2 wpx = pc.srcBasePx + vec2(float(wx), float(wy)) * pc.srcStepPx;
+                casLeftW = sampleScaledAt(wpx, wideDownscale);
+            }
+
+            // Lanes 0..127 cooperatively populate the 4 edges (32 px each); lanes 128..129 populate left corners
+            if (lid < 130u) {
                 int tileX = int(gl_WorkGroupID.x * 32u);
                 int tileY = int(gl_WorkGroupID.y * 32u);
                 int maxX = int(pc.dstExtent.x) - 1;
                 int maxY = int(pc.dstExtent.y) - 1;
                 int hx, hy;
                 uint dstSlot;
-                uint edge = lid >> 5u;
-                uint offE = lid & 31u;
-                if (edge == 0u) {
+                if (lid < 128u) {
+                    uint edge = lid >> 5u;
+                    uint offE = lid & 31u;
+                    if (edge == 0u) {
+                        hx = clamp(tileX - 1, 0, maxX);
+                        hy = clamp(tileY + int(offE), 0, maxY);
+                        dstSlot = (offE + 1u) * 34u + 0u;
+                    } else if (edge == 1u) {
+                        hx = clamp(tileX + 32, 0, maxX);
+                        hy = clamp(tileY + int(offE), 0, maxY);
+                        dstSlot = (offE + 1u) * 34u + 33u;
+                    } else if (edge == 2u) {
+                        hx = clamp(tileX + int(offE), 0, maxX);
+                        hy = clamp(tileY - 1, 0, maxY);
+                        dstSlot = 0u * 34u + (offE + 1u);
+                    } else {
+                        hx = clamp(tileX + int(offE), 0, maxX);
+                        hy = clamp(tileY + 32, 0, maxY);
+                        dstSlot = 33u * 34u + (offE + 1u);
+                    }
+                } else if (lid == 128u) {
                     hx = clamp(tileX - 1, 0, maxX);
-                    hy = clamp(tileY + int(offE), 0, maxY);
-                    dstSlot = (offE + 1u) * 34u + 0u;
-                } else if (edge == 1u) {
-                    hx = clamp(tileX + 32, 0, maxX);
-                    hy = clamp(tileY + int(offE), 0, maxY);
-                    dstSlot = (offE + 1u) * 34u + 33u;
-                } else if (edge == 2u) {
-                    hx = clamp(tileX + int(offE), 0, maxX);
                     hy = clamp(tileY - 1, 0, maxY);
-                    dstSlot = 0u * 34u + (offE + 1u);
+                    dstSlot = 0u;
                 } else {
-                    hx = clamp(tileX + int(offE), 0, maxX);
+                    hx = clamp(tileX - 1, 0, maxX);
                     hy = clamp(tileY + 32, 0, maxY);
-                    dstSlot = 33u * 34u + (offE + 1u);
+                    dstSlot = 33u * 34u + 0u;
                 }
                 vec2 hpx = pc.srcBasePx + vec2(float(hx), float(hy)) * pc.srcStepPx;
-                sCasTile[dstSlot] = sampleScaledAt(hpx, wideDownscale);
+                vec3 hv = sampleScaledAt(hpx, wideDownscale);
+                sCasR[dstSlot] = hv.r; sCasG[dstSlot] = hv.g; sCasB[dstSlot] = hv.b;
             }
             barrier();
 
             // 5-tap FidelityFX CAS: reuse rgb00..11 from VGPRs, reading only the 8 outer ring pixels from LDS
-            uint i00 = ty * 34u + tx;
-            uint i10 = i00 + 1u;
-            uint i01 = i00 + 34u;
-            uint i11 = i01 + 1u;
-            vec3 cas00 = casFilter(rgb00, sCasTile[i00 - 34u], rgb01, sCasTile[i00 - 1u], rgb10);
-            vec3 cas10 = casFilter(rgb10, sCasTile[i10 - 34u], rgb11, rgb00, sCasTile[i10 + 1u]);
-            vec3 cas01 = casFilter(rgb01, rgb00, sCasTile[i01 + 34u], sCasTile[i01 - 1u], rgb11);
-            vec3 cas11 = casFilter(rgb11, rgb10, sCasTile[i11 + 34u], rgb01, sCasTile[i11 + 1u]);
+            uint i00 = p00i;
+            uint i10 = p10i;
+            uint i01 = p01i;
+            uint i11 = p11i;
+            vec3 n00 = vec3(sCasR[i00 - 34u], sCasG[i00 - 34u], sCasB[i00 - 34u]);
+            vec3 w00 = vec3(sCasR[i00 - 1u],  sCasG[i00 - 1u],  sCasB[i00 - 1u]);
+            vec3 n10 = vec3(sCasR[i10 - 34u], sCasG[i10 - 34u], sCasB[i10 - 34u]);
+            vec3 e10 = vec3(sCasR[i10 + 1u],  sCasG[i10 + 1u],  sCasB[i10 + 1u]);
+            vec3 s01 = vec3(sCasR[i01 + 34u], sCasG[i01 + 34u], sCasB[i01 + 34u]);
+            vec3 w01 = vec3(sCasR[i01 - 1u],  sCasG[i01 - 1u],  sCasB[i01 - 1u]);
+            vec3 s11 = vec3(sCasR[i11 + 34u], sCasG[i11 + 34u], sCasB[i11 + 34u]);
+            vec3 e11 = vec3(sCasR[i11 + 1u],  sCasG[i11 + 1u],  sCasB[i11 + 1u]);
+            vec3 cas00 = casFilter(rgb00, n00, rgb01, w00, rgb10);
+            vec3 cas10 = casFilter(rgb10, n10, rgb11, rgb00, e10);
+            vec3 cas01 = casFilter(rgb01, rgb00, s01, w01, rgb11);
+            vec3 cas11 = casFilter(rgb11, rgb10, s11, rgb01, e11);
             rgb00 = cas00;
             rgb10 = cas10;
             rgb01 = cas01;
             rgb11 = cas11;
+
+            // Compute CAS-sharpened left-edge border in Wave 0 so lane 0 chroma matches tile interior
+            if (lid < 32u) {
+                uint lc = (lid + 1u) * 34u + 0u;
+                vec3 cc = vec3(sCasR[lc],       sCasG[lc],       sCasB[lc]);
+                vec3 cn = vec3(sCasR[lc - 34u], sCasG[lc - 34u], sCasB[lc - 34u]);
+                vec3 cs = vec3(sCasR[lc + 34u], sCasG[lc + 34u], sCasB[lc + 34u]);
+                vec3 ce = vec3(sCasR[lc + 1u],  sCasG[lc + 1u],  sCasB[lc + 1u]);
+                sBorder[lid] = casFilter(cc, cn, cs, casLeftW, ce);
+            }
 
             // Share sharpened right column with neighbor for AVCHROMA_LOC_LEFT
             vec3 shufL0 = subgroupShuffleUp(rgb10, 1u);
             vec3 shufL1 = subgroupShuffleUp(rgb11, 1u);
             if (gl_SubgroupSize < 16u) {
                 if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u && gl_LocalInvocationID.x < 15u) {
-                    sSubR0[gl_LocalInvocationID.y] = rgb10;
-                    sSubR1[gl_LocalInvocationID.y] = rgb11;
+                    uint slot = gl_LocalInvocationID.y * 3u + (gl_LocalInvocationID.x >> 2u);
+                    sSubR0[slot] = rgb10;
+                    sSubR1[slot] = rgb11;
                 }
-                barrier();
             }
+            barrier();
             if (gl_LocalInvocationID.x == 0u) {
-                rgbL0 = sCasTile[ty * 34u + 0u];
-                rgbL1 = sCasTile[(ty + 1u) * 34u + 0u];
+                rgbL0 = sBorder[gl_LocalInvocationID.y * 2u];
+                rgbL1 = sBorder[gl_LocalInvocationID.y * 2u + 1u];
             } else if (gl_SubgroupSize < 16u && gl_SubgroupInvocationID == 0u) {
-                rgbL0 = sSubR0[gl_LocalInvocationID.y];
-                rgbL1 = sSubR1[gl_LocalInvocationID.y];
+                uint slot = gl_LocalInvocationID.y * 3u + ((gl_LocalInvocationID.x - 1u) >> 2u);
+                rgbL0 = sSubR0[slot];
+                rgbL1 = sSubR1[slot];
             } else {
                 rgbL0 = shufL0;
                 rgbL1 = shufL1;
@@ -776,8 +835,9 @@ void main() {
             }
             if (gl_SubgroupSize < 16u) {
                 if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u && gl_LocalInvocationID.x < 15u) {
-                    sSubR0[gl_LocalInvocationID.y] = rgb10;
-                    sSubR1[gl_LocalInvocationID.y] = rgb11;
+                    uint slot = gl_LocalInvocationID.y * 3u + (gl_LocalInvocationID.x >> 2u);
+                    sSubR0[slot] = rgb10;
+                    sSubR1[slot] = rgb11;
                 }
             }
             barrier();
@@ -786,8 +846,9 @@ void main() {
                 rgbL0 = sBorder[gl_LocalInvocationID.y * 2u];
                 rgbL1 = sBorder[gl_LocalInvocationID.y * 2u + 1u];
             } else if (gl_SubgroupSize < 16u && gl_SubgroupInvocationID == 0u) {
-                rgbL0 = sSubR0[gl_LocalInvocationID.y];
-                rgbL1 = sSubR1[gl_LocalInvocationID.y];
+                uint slot = gl_LocalInvocationID.y * 3u + ((gl_LocalInvocationID.x - 1u) >> 2u);
+                rgbL0 = sSubR0[slot];
+                rgbL1 = sSubR1[slot];
             } else {
                 rgbL0 = shufL0;
                 rgbL1 = shufL1;
@@ -815,8 +876,9 @@ void main() {
         sharpYuvRefine(rgb00, rgb10, rgb01, rgb11, rgbL0, rgbL1, ysNorm, cbNorm, crNorm);
 
         // Map normalized Y' [0..1] and Cb'/Cr' [-0.5..+0.5] using exact push-constant range scale/offset
+        // Note: pc.cbCoeffs.z == (1 - kb) * c_scale / (2 * (1 - kb)) == 0.5 * c_scale
         const float yScale = pc.yCoeffs.x + pc.yCoeffs.y + pc.yCoeffs.z;
-        const float cScale = pc.cbCoeffs.z * (2.0 * (1.0 - kb));
+        const float cScale = pc.cbCoeffs.z * 2.0;
         ys = ysNorm * yScale + pc.yCoeffs.w;
         cb = cbNorm * cScale + pc.cbCoeffs.w;
         cr = crNorm * cScale + pc.crCoeffs.w;

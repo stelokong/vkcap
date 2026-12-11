@@ -102,7 +102,8 @@ std::expected<KmsSurface, std::string> export_fb_to_surface_locked(int drm_fd, u
     surf.drm_fourcc = fb2.pixel_format;
     surf.width = fb2.width;
     surf.height = fb2.height;
-    surf.has_modifier = (fb2.flags & DRM_MODE_FB_MODIFIERS) != 0;
+    surf.has_modifier = ((fb2.flags & DRM_MODE_FB_MODIFIERS) != 0) &&
+                        (fb2.modifier[0] != DRM_FORMAT_MOD_INVALID);
     surf.drm_modifier = surf.has_modifier ? fb2.modifier[0] : DRM_FORMAT_MOD_INVALID;
 
     uint32_t num_planes = 0;
@@ -135,7 +136,15 @@ std::expected<KmsSurface, std::string> export_fb_to_surface_locked(int drm_fd, u
         }
         surf.planes[i].offset = fb2.offsets[i];
         surf.planes[i].stride = fb2.pitches[i];
-        surf.planes[i].size = fb2.pitches[i] * fb2.height;
+        // Query true dma-buf BO size via lseek(SEEK_END); avoids overestimating subsampled
+        // auxiliary planes (CCS/DCC metadata) as pitches[i] * fb2.height.
+        const off_t bo_sz = ::lseek(surf.planes[i].fd, 0, SEEK_END);
+        if (bo_sz > 0) {
+            (void)::lseek(surf.planes[i].fd, 0, SEEK_SET);
+            surf.planes[i].size = static_cast<uint64_t>(bo_sz);
+        } else {
+            surf.planes[i].size = (i == 0) ? (static_cast<uint64_t>(fb2.pitches[i]) * fb2.height) : 0u;
+        }
     }
 
     close_gem_handles(drm_fd, fb2.handles);
@@ -253,8 +262,8 @@ ConnectorColorInfo read_connector_color_info(int drm_fd, uint32_t connector_id) 
                     if (m.min_display_mastering_luminance > 0) {
                         dst.min_display_nits = static_cast<double>(m.min_display_mastering_luminance) * 0.0001;
                     }
-                    if (m.max_cll > 0) dst.max_cll = m.max_cll;
-                    if (m.max_fall > 0) dst.max_fall = m.max_fall;
+                    dst.max_cll = m.max_cll;
+                    dst.max_fall = m.max_fall;
                 }
             }
             drmModeFreePropertyBlob(blob);
@@ -378,8 +387,13 @@ struct KmsCapture::Impl {
     uint32_t prop_primary_src_y = 0;
     uint32_t prop_primary_src_w = 0;
     uint32_t prop_primary_src_h = 0;
+    uint32_t prop_primary_crtc_x = 0;
+    uint32_t prop_primary_crtc_y = 0;
+    uint32_t prop_primary_crtc_w = 0;
+    uint32_t prop_primary_crtc_h = 0;
 
     uint32_t prop_cursor_fb = 0;
+    uint32_t prop_cursor_crtc = 0;
     uint32_t prop_cursor_x = 0;
     uint32_t prop_cursor_y = 0;
     uint32_t prop_cursor_w = 0;
@@ -409,6 +423,10 @@ struct KmsCapture::Impl {
     uint32_t last_primary_src_y = 0;
     uint32_t last_primary_src_w = 0;
     uint32_t last_primary_src_h = 0;
+    int32_t last_primary_crtc_x = 0;
+    int32_t last_primary_crtc_y = 0;
+    uint32_t last_primary_crtc_w = 0;
+    uint32_t last_primary_crtc_h = 0;
     uint32_t last_cursor_fb_id = 0;
     int32_t last_cursor_x = 0;
     int32_t last_cursor_y = 0;
@@ -498,18 +516,27 @@ std::expected<std::vector<KmsDisplayInfo>, std::string> KmsCapture::enumerate_di
                             }
                         }
 
-                        if (pres) {
+                        if (pres && crtc_idx < 32u) {
+                            bool matched_primary = false;
+                            bool matched_cursor = false;
                             for (uint32_t pi = 0; pi < pres->count_planes; ++pi) {
                                 drmModePlanePtr pl = drmModeGetPlane(fd, pres->planes[pi]);
                                 if (!pl) continue;
                                 if ((pl->possible_crtcs & (1u << crtc_idx)) != 0) {
                                     PlaneProps pp = read_plane_props(fd, pl->plane_id);
+                                    const uint32_t plane_crtc = (pp.crtc_id != 0) ? pp.crtc_id : pl->crtc_id;
                                     if (pp.type == DRM_PLANE_TYPE_PRIMARY) {
-                                        if (pl->crtc_id == crtc->crtc_id || info.primary_plane_id == 0) {
+                                        if (plane_crtc == crtc->crtc_id) {
+                                            info.primary_plane_id = pl->plane_id;
+                                            matched_primary = true;
+                                        } else if (!matched_primary && plane_crtc == 0 && info.primary_plane_id == 0) {
                                             info.primary_plane_id = pl->plane_id;
                                         }
                                     } else if (pp.type == DRM_PLANE_TYPE_CURSOR) {
-                                        if (pl->crtc_id == crtc->crtc_id || info.cursor_plane_id == 0) {
+                                        if (plane_crtc == crtc->crtc_id) {
+                                            info.cursor_plane_id = pl->plane_id;
+                                            matched_cursor = true;
+                                        } else if (!matched_cursor && plane_crtc == 0 && info.cursor_plane_id == 0) {
                                             info.cursor_plane_id = pl->plane_id;
                                         }
                                     }
@@ -590,6 +617,10 @@ std::expected<std::unique_ptr<KmsCapture>, std::string> KmsCapture::open(const C
                 else if (std::strcmp(p->name, "SRC_Y") == 0) impl->prop_primary_src_y = props->props[i];
                 else if (std::strcmp(p->name, "SRC_W") == 0) impl->prop_primary_src_w = props->props[i];
                 else if (std::strcmp(p->name, "SRC_H") == 0) impl->prop_primary_src_h = props->props[i];
+                else if (std::strcmp(p->name, "CRTC_X") == 0) impl->prop_primary_crtc_x = props->props[i];
+                else if (std::strcmp(p->name, "CRTC_Y") == 0) impl->prop_primary_crtc_y = props->props[i];
+                else if (std::strcmp(p->name, "CRTC_W") == 0) impl->prop_primary_crtc_w = props->props[i];
+                else if (std::strcmp(p->name, "CRTC_H") == 0) impl->prop_primary_crtc_h = props->props[i];
                 drmModeFreeProperty(p);
             }
             drmModeFreeObjectProperties(props);
@@ -604,6 +635,7 @@ std::expected<std::unique_ptr<KmsCapture>, std::string> KmsCapture::open(const C
                 drmModePropertyPtr p = drmModeGetProperty(impl->drm_fd, props->props[i]);
                 if (!p) continue;
                 if (std::strcmp(p->name, "FB_ID") == 0) impl->prop_cursor_fb = props->props[i];
+                else if (std::strcmp(p->name, "CRTC_ID") == 0) impl->prop_cursor_crtc = props->props[i];
                 else if (std::strcmp(p->name, "CRTC_X") == 0) impl->prop_cursor_x = props->props[i];
                 else if (std::strcmp(p->name, "CRTC_Y") == 0) impl->prop_cursor_y = props->props[i];
                 else if (std::strcmp(p->name, "CRTC_W") == 0) impl->prop_cursor_w = props->props[i];
@@ -669,6 +701,8 @@ std::expected<KmsFrame, std::string> KmsCapture::grab_frame_dedup(uint64_t vblan
     // 1. Query primary plane FB_ID + SRC_X/Y/W/H via single stack ioctl (0 heap allocations)
     uint32_t fb_id = 0;
     uint32_t p_src_x = 0, p_src_y = 0, p_src_w = 0, p_src_h = 0;
+    int32_t p_crtc_x = 0, p_crtc_y = 0;
+    uint32_t p_crtc_w = 0, p_crtc_h = 0;
     if (impl_->display.primary_plane_id != 0 && impl_->prop_primary_fb != 0) {
         uint32_t prop_ids[64]{};
         uint64_t prop_vals[64]{};
@@ -687,6 +721,10 @@ std::expected<KmsFrame, std::string> KmsCapture::grab_frame_dedup(uint64_t vblan
                 else if (id == impl_->prop_primary_src_y) p_src_y = static_cast<uint32_t>(val >> 16);
                 else if (id == impl_->prop_primary_src_w) p_src_w = static_cast<uint32_t>(val >> 16);
                 else if (id == impl_->prop_primary_src_h) p_src_h = static_cast<uint32_t>(val >> 16);
+                else if (id == impl_->prop_primary_crtc_x) p_crtc_x = static_cast<int32_t>(val);
+                else if (id == impl_->prop_primary_crtc_y) p_crtc_y = static_cast<int32_t>(val);
+                else if (id == impl_->prop_primary_crtc_w) p_crtc_w = static_cast<uint32_t>(val);
+                else if (id == impl_->prop_primary_crtc_h) p_crtc_h = static_cast<uint32_t>(val);
             }
         };
         if (::ioctl(impl_->drm_fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &req) == 0) {
@@ -730,6 +768,7 @@ std::expected<KmsFrame, std::string> KmsCapture::grab_frame_dedup(uint64_t vblan
 
     // 2. Query cursor plane properties via direct stack ioctl (1 ioctl instead of 2, 0 heap allocs)
     uint32_t c_fb = 0;
+    uint32_t c_crtc = 0;
     int32_t cx = 0, cy = 0;
     uint32_t cw = 0, ch = 0;
     if (impl_->cfg.capture_cursor && impl_->display.cursor_plane_id != 0 && impl_->prop_cursor_fb != 0) {
@@ -746,6 +785,7 @@ std::expected<KmsFrame, std::string> KmsCapture::grab_frame_dedup(uint64_t vblan
                 const uint32_t id = ids[i];
                 const uint64_t val = vals[i];
                 if (id == impl_->prop_cursor_fb) c_fb = static_cast<uint32_t>(val);
+                else if (id == impl_->prop_cursor_crtc) c_crtc = static_cast<uint32_t>(val);
                 else if (id == impl_->prop_cursor_x) cx = static_cast<int32_t>(val);
                 else if (id == impl_->prop_cursor_y) cy = static_cast<int32_t>(val);
                 else if (id == impl_->prop_cursor_w) cw = static_cast<uint32_t>(val);
@@ -831,6 +871,10 @@ std::expected<KmsFrame, std::string> KmsCapture::grab_frame_dedup(uint64_t vblan
         }
     }
 
+    const bool cursor_on_crtc = (impl_->prop_cursor_crtc == 0 || c_crtc == impl_->display.crtc_id);
+    const bool cursor_active = (c_fb != 0 && cw > 0 && ch > 0 && cursor_on_crtc);
+    const uint32_t eff_c_fb = cursor_active ? c_fb : 0u;
+
     // Zero-ioctl duplicate-frame fast-path: if the CRTC vblank sequence has not advanced since
     // our last grab AND primary fb_id + plane rect + cursor state + CRTC LUT are identical, no flip occurred.
     if (!crtc_color_changed &&
@@ -841,7 +885,11 @@ std::expected<KmsFrame, std::string> KmsCapture::grab_frame_dedup(uint64_t vblan
         p_src_y == impl_->last_primary_src_y &&
         p_src_w == impl_->last_primary_src_w &&
         p_src_h == impl_->last_primary_src_h &&
-        c_fb == impl_->last_cursor_fb_id &&
+        p_crtc_x == impl_->last_primary_crtc_x &&
+        p_crtc_y == impl_->last_primary_crtc_y &&
+        p_crtc_w == impl_->last_primary_crtc_w &&
+        p_crtc_h == impl_->last_primary_crtc_h &&
+        eff_c_fb == impl_->last_cursor_fb_id &&
         cx == impl_->last_cursor_x &&
         cy == impl_->last_cursor_y &&
         cw == impl_->last_cursor_w &&
@@ -877,18 +925,17 @@ std::expected<KmsFrame, std::string> KmsCapture::grab_frame_dedup(uint64_t vblan
         return dst;
     };
 
-    const bool cursor_active = (c_fb != 0 && cw > 0 && ch > 0);
     if (!cursor_active && impl_->cached_cursor_fb_id != 0) {
         impl_->cached_cursor_surface.close_fds();
         impl_->cached_cursor_fb_id = 0;
         impl_->cached_cursor_age = 0;
     }
 
-    // Re-validate cached cursor fb_id every 60 frames (~1s) in case the compositor reused the ID
+    // Re-validate cached cursor fb_id every 60 frames (~1s) in case the compositor reused the ID.
+    // Don't compare cached FB dimensions against CRTC_W/H (cw/ch), which differ for hardware-scaled cursors.
     const bool cursor_cache_hit = cursor_active &&
                                   impl_->cached_cursor_fb_id == c_fb &&
-                                  impl_->cached_cursor_surface.width == cw &&
-                                  impl_->cached_cursor_surface.height == ch &&
+                                  impl_->cached_cursor_surface.num_planes > 0 &&
                                   impl_->cached_cursor_age < 60u;
 
     // 3. Single ScopedCapSysAdmin window for primary (+ cursor only on cursor fb_id change)
@@ -935,24 +982,46 @@ std::expected<KmsFrame, std::string> KmsCapture::grab_frame_dedup(uint64_t vblan
     }
 
     // Honor DRM primary plane SRC_X/Y/W/H for unified multi-monitor framebuffers (common on X11)
+    uint32_t eff_src_x = 0, eff_src_y = 0;
+    uint32_t eff_src_w = frame.primary.width;
+    uint32_t eff_src_h = frame.primary.height;
     if (p_src_w >= 2 && p_src_h >= 2 &&
         p_src_x < frame.primary.width && p_src_y < frame.primary.height) {
         const uint32_t clamped_w = std::min(p_src_w, frame.primary.width - p_src_x);
         const uint32_t clamped_h = std::min(p_src_h, frame.primary.height - p_src_y);
-        if (clamped_w >= 2 && clamped_h >= 2 &&
-            (p_src_x != 0 || p_src_y != 0 ||
-             clamped_w != frame.primary.width || clamped_h != frame.primary.height)) {
-            frame.plane_src = {
-                static_cast<int32_t>(p_src_x),
-                static_cast<int32_t>(p_src_y),
-                static_cast<int32_t>(clamped_w),
-                static_cast<int32_t>(clamped_h),
-            };
-            // Cursor CRTC_X/Y are display-local; shift into source framebuffer coordinates
-            if (frame.cursor.visible) {
-                frame.cursor.x += frame.plane_src.x;
-                frame.cursor.y += frame.plane_src.y;
+        if (clamped_w >= 2 && clamped_h >= 2) {
+            eff_src_x = p_src_x;
+            eff_src_y = p_src_y;
+            eff_src_w = clamped_w;
+            eff_src_h = clamped_h;
+            if (p_src_x != 0 || p_src_y != 0 ||
+                clamped_w != frame.primary.width || clamped_h != frame.primary.height) {
+                frame.plane_src = {
+                    static_cast<int32_t>(p_src_x),
+                    static_cast<int32_t>(p_src_y),
+                    static_cast<int32_t>(clamped_w),
+                    static_cast<int32_t>(clamped_h),
+                };
             }
+        }
+    }
+
+    // Map cursor from CRTC coordinates into primary framebuffer coordinates (handles both
+    // multi-monitor plane_src offsets AND hardware plane scaling / letterboxing).
+    if (frame.cursor.visible) {
+        if (p_crtc_w > 0 && p_crtc_h > 0 &&
+            (p_crtc_x != 0 || p_crtc_y != 0 || p_crtc_w != eff_src_w || p_crtc_h != eff_src_h)) {
+            const double sx = static_cast<double>(eff_src_w) / static_cast<double>(p_crtc_w);
+            const double sy = static_cast<double>(eff_src_h) / static_cast<double>(p_crtc_h);
+            frame.cursor.x = static_cast<int32_t>(std::llround(static_cast<double>(cx - p_crtc_x) * sx)) +
+                             static_cast<int32_t>(eff_src_x);
+            frame.cursor.y = static_cast<int32_t>(std::llround(static_cast<double>(cy - p_crtc_y) * sy)) +
+                             static_cast<int32_t>(eff_src_y);
+            frame.cursor.width = std::max<int32_t>(1, static_cast<int32_t>(std::llround(static_cast<double>(cw) * sx)));
+            frame.cursor.height = std::max<int32_t>(1, static_cast<int32_t>(std::llround(static_cast<double>(ch) * sy)));
+        } else if (frame.plane_src.valid()) {
+            frame.cursor.x += frame.plane_src.x;
+            frame.cursor.y += frame.plane_src.y;
         }
     }
 
@@ -964,7 +1033,11 @@ std::expected<KmsFrame, std::string> KmsCapture::grab_frame_dedup(uint64_t vblan
     impl_->last_primary_src_y = p_src_y;
     impl_->last_primary_src_w = p_src_w;
     impl_->last_primary_src_h = p_src_h;
-    impl_->last_cursor_fb_id = c_fb;
+    impl_->last_primary_crtc_x = p_crtc_x;
+    impl_->last_primary_crtc_y = p_crtc_y;
+    impl_->last_primary_crtc_w = p_crtc_w;
+    impl_->last_primary_crtc_h = p_crtc_h;
+    impl_->last_cursor_fb_id = eff_c_fb;
     impl_->last_cursor_x = cx;
     impl_->last_cursor_y = cy;
     impl_->last_cursor_w = cw;

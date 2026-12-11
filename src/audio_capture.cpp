@@ -77,19 +77,30 @@ void on_core_done(void *data, uint32_t id, int seq) {
     }
 }
 
+void on_core_error(void *data, uint32_t id, int /*seq*/, int /*res*/, const char * /*message*/) {
+    auto *st = static_cast<EnumState *>(data);
+    if (id == PW_ID_CORE && st && st->loop) {
+        pw_main_loop_quit(st->loop);
+    }
+}
+
 struct CaptureStream {
     pw_stream *stream = nullptr;
     spa_hook listener{};
     AdaptiveAudioBuffer ring;
     std::atomic<uint32_t> channels{2};
+    std::atomic<bool> format_f32{true};
 };
 
 void on_stream_param_changed(void *userdata, uint32_t id, const spa_pod *param) {
     if (!param || id != SPA_PARAM_Format) return;
     auto *cs = static_cast<CaptureStream *>(userdata);
     spa_audio_info_raw info{};
-    if (spa_format_audio_raw_parse(param, &info) >= 0 && info.channels > 0) {
-        cs->channels.store(info.channels, std::memory_order_release);
+    if (spa_format_audio_raw_parse(param, &info) >= 0) {
+        cs->format_f32.store(info.format == SPA_AUDIO_FORMAT_F32, std::memory_order_release);
+        if (info.channels > 0) {
+            cs->channels.store(info.channels, std::memory_order_release);
+        }
     }
 }
 
@@ -99,15 +110,18 @@ void on_stream_process(void *userdata) {
     if (!b) return;
 
     spa_buffer *buf = b->buffer;
-    if (buf->n_datas > 0 && buf->datas[0].data != nullptr && buf->datas[0].chunk != nullptr) {
+    if (buf->n_datas > 0 && buf->datas[0].data != nullptr && buf->datas[0].chunk != nullptr &&
+        cs->format_f32.load(std::memory_order_acquire)) {
         const auto *chunk = buf->datas[0].chunk;
-        if ((chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) == 0 && chunk->size > 0) {
+        const uint32_t maxsize = buf->datas[0].maxsize;
+        if ((chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) == 0 && chunk->size > 0 && chunk->offset < maxsize) {
+            const uint32_t clamped_size = std::min(chunk->size, maxsize - chunk->offset);
             const uint32_t ch = cs->channels.load(std::memory_order_acquire);
             if (ch > 0) {
                 const auto *base = static_cast<const uint8_t *>(buf->datas[0].data) + chunk->offset;
                 const auto *samples = reinterpret_cast<const float *>(base);
                 const size_t stride = sizeof(float) * static_cast<size_t>(ch);
-                const size_t nframes = chunk->size / stride;
+                const size_t nframes = clamped_size / stride;
                 if (ch == 2) {
                     cs->ring.push_frames(samples, nframes);
                 } else if (ch == 1) {
@@ -126,7 +140,7 @@ void on_stream_process(void *userdata) {
                     }
                 } else {
                     // Multi-channel (>2ch) downmix on stack (0 allocs): standard SMPTE 5.1/7.1 fold
-                    // when ch >= 6 (FL=0, FR=1, FC=2, LFE=3, RL/SL=4, RR/SR=5), else take channels 0/1.
+                    // when ch >= 6 (FL=0, FR=1, FC=2, LFE=3, RL=4, RR=5, SL=6, SR=7), else take channels 0/1.
                     float stereo[512];
                     size_t pos = 0;
                     while (pos < nframes) {
@@ -135,7 +149,11 @@ void on_stream_process(void *userdata) {
                             const float *f = samples + (pos + i) * ch;
                             float l = f[0];
                             float r = f[1];
-                            if (ch >= 6) {
+                            if (ch >= 8) {
+                                const float c = 0.70710678f * f[2];
+                                l = (l + c + 0.5f * (f[4] + f[6])) * 0.65f;
+                                r = (r + c + 0.5f * (f[5] + f[7])) * 0.65f;
+                            } else if (ch >= 6) {
                                 const float c = 0.70710678f * f[2];
                                 l = (l + c + 0.5f * f[4]) * 0.7f;
                                 r = (r + c + 0.5f * f[5]) * 0.7f;
@@ -176,13 +194,13 @@ struct AudioCapture::Impl {
     ~Impl() {
         if (loop) {
             pw_thread_loop_lock(loop);
+            // Let pw_stream_destroy() disconnect and synchronize with the RT data thread
+            // before cleaning listener hooks (calling spa_hook_remove() first races RT process).
             if (sys_stream && sys_stream->stream) {
-                spa_hook_remove(&sys_stream->listener);
                 pw_stream_destroy(sys_stream->stream);
                 sys_stream->stream = nullptr;
             }
             if (mic_stream && mic_stream->stream) {
-                spa_hook_remove(&mic_stream->listener);
                 pw_stream_destroy(mic_stream->stream);
                 mic_stream->stream = nullptr;
             }
@@ -224,6 +242,12 @@ std::expected<std::vector<AudioDeviceInfo>, std::string> AudioCapture::enumerate
     }
 
     pw_registry *reg = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
+    if (!reg) {
+        pw_core_disconnect(core);
+        pw_context_destroy(ctx);
+        pw_main_loop_destroy(loop);
+        return std::unexpected("pw_core_get_registry failed");
+    }
     EnumState st{};
     st.loop = loop;
 
@@ -237,6 +261,7 @@ std::expected<std::vector<AudioDeviceInfo>, std::string> AudioCapture::enumerate
     pw_core_events core_ev{};
     core_ev.version = PW_VERSION_CORE_EVENTS;
     core_ev.done = on_core_done;
+    core_ev.error = on_core_error;
     pw_core_add_listener(core, &core_hook, &core_ev, &st);
 
     st.sync_seq = pw_core_sync(core, PW_ID_CORE, 0);
@@ -265,7 +290,7 @@ std::expected<std::unique_ptr<AudioCapture>, std::string> AudioCapture::start(co
     std::string resolved_mic_desc = "default";
     if (cfg.capture_mic && !cfg.mic_target.empty() && lower_copy(cfg.mic_target) != "default") {
         auto mics_res = enumerate_microphones();
-        if (mics_res && !mics_res->empty()) {
+        if (mics_res) {
             const auto &mics = *mics_res;
             bool matched = false;
             size_t idx = 0;
@@ -426,9 +451,14 @@ void AudioCapture::reset_sync() noexcept {
     if (impl_->mic_stream) impl_->mic_stream->ring.reset();
 }
 
-void AudioCapture::resume_sync() noexcept {
-    if (impl_->sys_stream) impl_->sys_stream->ring.trim_to_cushion();
-    if (impl_->mic_stream) impl_->mic_stream->ring.trim_to_cushion();
+void AudioCapture::drain_while_paused(size_t extra_frames) noexcept {
+    if (impl_->sys_stream) impl_->sys_stream->ring.drain_excess_to_cushion(extra_frames);
+    if (impl_->mic_stream) impl_->mic_stream->ring.drain_excess_to_cushion(extra_frames);
+}
+
+void AudioCapture::resume_sync(size_t extra_frames) noexcept {
+    if (impl_->sys_stream) impl_->sys_stream->ring.trim_to_cushion(extra_frames);
+    if (impl_->mic_stream) impl_->mic_stream->ring.trim_to_cushion(extra_frames);
 }
 
 void AudioCapture::read_mixed_frames(float *dst, size_t nb_frames) noexcept {
